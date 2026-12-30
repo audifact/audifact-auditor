@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from audifact_auditor import __version__
 from audifact_auditor.fetch import fetch_public_ledger
+from audifact_auditor.verify_event import failed, verify_event_checks
 from audifact_auditor.verify_ledger import verify_public_ledger
 from audifact_auditor.verify_snapshot import verify_snapshot_file
 
@@ -75,8 +77,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
     )
     _ok(f"manifest_generated_at={_shown(summary['manifest_generated_at'])}")
     _ok(f"state={summary['state_result']}")
+    _ok(f"state_path={summary['state_path']}")
     _ok("manifest verified")
-    _ok("public ledger chain verified")
+    if summary.get("truncated_fetch"):
+        _ok(
+            "partial copy: checked "
+            f"{summary['snapshots_checked']} of "
+            f"{summary['source_latest_snapshot_seq']} snapshots"
+        )
+    else:
+        _ok("public ledger chain verified")
     return 0
 
 
@@ -92,6 +102,25 @@ def cmd_verify_snapshot(args: argparse.Namespace) -> int:
     _ok(f"signing_key={summary['signing_key']}")
     _ok("snapshot signature verified")
     return 0
+
+
+def cmd_verify_event(args: argparse.Namespace) -> int:
+    api_key = (args.api_key or os.environ.get("AUDIFACT_API_KEY") or "").strip()
+    if not api_key:
+        _fail("provide --api-key or AUDIFACT_API_KEY")
+        return 2
+    try:
+        checks = verify_event_checks(
+            args.event_hash,
+            base_url=args.base_url,
+            api_key=api_key,
+        )
+    except Exception as exc:
+        _fail(str(exc))
+        return 1
+    for item in checks:
+        print(item.line())
+    return 1 if failed(checks) else 0
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
@@ -157,7 +186,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument(
         "--state",
         default=None,
-        help="Path for the saved tip (default: <ledger>/.auditor_state.json)",
+        help=(
+            "Path for the saved tip "
+            "(default: ~/.audifact-auditor/state-<id>.json, "
+            "id = first 16 hex characters of snapshot 1's ledger hash)"
+        ),
     )
     p_verify.add_argument(
         "--max-age-hours",
@@ -175,6 +208,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--base-url", help="Site base URL for signing keys")
     p_snap.add_argument("--keys", help="Path to signing_keys.json")
     p_snap.set_defaults(func=cmd_verify_snapshot)
+
+    p_event = sub.add_parser(
+        "verify-event",
+        help="Check one event hash, and the signed body for hash v2",
+    )
+    p_event.add_argument("event_hash", help="64-character hex event hash")
+    p_event.add_argument(
+        "--base-url",
+        default="https://api.audifact.io",
+        help="API base URL (default: https://api.audifact.io)",
+    )
+    p_event.add_argument(
+        "--api-key",
+        help="API key for the owning organization. Defaults to AUDIFACT_API_KEY.",
+    )
+    p_event.set_defaults(func=cmd_verify_event)
 
     p_fetch = sub.add_parser(
         "fetch",

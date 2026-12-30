@@ -244,12 +244,26 @@ def verify_public_ledger(
     generated_at = manifest.get("generated_at")
     _check_max_age(generated_at, max_age_hours, clock)
 
-    state_result = check_and_record(
-        resolve_state_path(ledger_dir, state_path),
-        hashes_by_seq,
-        latest_snapshot_seq,
-        latest_ledger_hash,
-    )
+    snapshot1_hash = hashes_by_seq.get(1)
+    if not isinstance(snapshot1_hash, str):
+        raise Exception("snapshot 1 ledger_hash is missing")
+    resolved_state = resolve_state_path(snapshot1_hash, state_path)
+    truncated = manifest.get("truncated_fetch") is True
+    source_latest = manifest.get("source_latest_snapshot_seq")
+    if truncated:
+        if isinstance(source_latest, bool) or not isinstance(source_latest, int) or source_latest < 1:
+            raise Exception(
+                "manifest truncated_fetch is missing source_latest_snapshot_seq"
+            )
+        # A short copy must not be recorded as the ledger tip.
+        state_result = "skipped (partial copy)"
+    else:
+        state_result = check_and_record(
+            resolved_state,
+            hashes_by_seq,
+            latest_snapshot_seq,
+            latest_ledger_hash,
+        )
 
     latest_confirmed_seq = None
     latest_confirmed_height = None
@@ -283,4 +297,7 @@ def verify_public_ledger(
         "latest_btc_confirmed_block_time": latest_confirmed_time,
         "manifest_generated_at": generated_at,
         "state_result": state_result,
+        "state_path": str(resolved_state),
+        "truncated_fetch": truncated,
+        "source_latest_snapshot_seq": source_latest if truncated else None,
     }

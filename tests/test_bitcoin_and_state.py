@@ -8,14 +8,14 @@ from datetime import datetime, timedelta, timezone
 from urllib.error import URLError
 
 import pytest
-from bitcoin.core import CBlockHeader
+from bitcoin.core import CheckProofOfWork, CheckProofOfWorkError, b2lx
 from nacl.signing import SigningKey
 from opentimestamps.core.notary import BitcoinBlockHeaderAttestation
 from opentimestamps.core.op import OpSHA256
 from opentimestamps.core.serialize import BytesSerializationContext
 from opentimestamps.core.timestamp import DetachedTimestampFile, Timestamp
 
-from audifact_auditor.bitcoin import default_fetch_header
+from audifact_auditor.bitcoin import default_fetch_header, parse_block_header
 from audifact_auditor.cli import main
 from audifact_auditor.signatures import compute_anchor_export_hash
 from audifact_auditor.verify_ledger import verify_public_ledger
@@ -24,6 +24,23 @@ from audifact_auditor.verify_ledger import verify_public_ledger
 HEIGHT = 800000
 BLOCK_TIME = 1_700_000_000
 NOW = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+
+# Mainnet-easiest headers (nBits 0x1d00ffff) whose hash meets CheckProofOfWork.
+# Keyed by hashMerkleRoot. Mined once; the nonce search is not part of the test.
+_MINED = {
+    bytes.fromhex("5c24b9834d8865fd44e21efb841fcd6735efd673c2fffa209a30e696beacb397"):
+        "0100000011111111111111111111111111111111111111111111111111111111111111115c24b9834d8865fd44e21efb841fcd6735efd673c2fffa209a30e696beacb39700f15365ffff001d644d1a1b",
+    bytes.fromhex("2222222222222222222222222222222222222222222222222222222222222222"):
+        "010000001111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222200f15365ffff001dc171982b",
+}
+
+
+@pytest.fixture(autouse=True)
+def _home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    return home
 
 
 def _signer(tmp_path):
@@ -64,15 +81,23 @@ def _ots(file_digest: bytes, *, direct: bool) -> bytes:
 
 
 def _header_hex(merkle: bytes, n_time: int = BLOCK_TIME) -> str:
-    header = CBlockHeader(
-        nVersion=1,
-        hashPrevBlock=b"\x11" * 32,
-        hashMerkleRoot=merkle,
-        nTime=n_time,
-        nBits=0x1D00FFFF,
-        nNonce=1,
-    )
-    return header.serialize().hex()
+    del n_time
+    try:
+        header_hex = _MINED[merkle]
+    except KeyError as exc:
+        raise AssertionError(f"no mined header for {merkle.hex()}") from exc
+    if not header_hex:
+        raise AssertionError(f"mined header for {merkle.hex()} is empty")
+    return header_hex
+
+
+def _display_hash(header_hex: str) -> str:
+    return b2lx(parse_block_header(header_hex).GetHash())
+
+
+def _block_time(header_hex: str) -> str:
+    n_time = parse_block_header(header_hex).nTime
+    return datetime.fromtimestamp(n_time, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _good_merkle(file_digest: bytes) -> bytes:
@@ -138,10 +163,12 @@ def _generated_at(when: datetime | None = None) -> str:
     return (when or NOW).isoformat()
 
 
-def _fetcher(header_hex: str, calls: list):
+def _fetcher(header_hex: str, calls: list, block_hash: str | None = None):
+    shown = _display_hash(header_hex) if block_hash is None else block_hash
+
     def fetch(api, height):
         calls.append((api, height))
-        return {"block_hash": "ab" * 32, "header_hex": header_hex}
+        return {"block_hash": shown, "header_hex": header_hex}
     return fetch
 
 
@@ -156,7 +183,9 @@ def _one(tmp_path, *, direct=False, generated_at=None, anchor_count=1):
         generated_at or _generated_at(),
         anchor_counts={1: anchor_count},
     )
-    merkle = _file_digest(ledger_hash) if direct else _good_merkle(_file_digest(ledger_hash))
+    if direct:
+        return root, keys, ""
+    merkle = _good_merkle(_file_digest(ledger_hash))
     return root, keys, _header_hex(merkle)
 
 
@@ -173,9 +202,7 @@ def test_good_proof_and_matching_header_passes(tmp_path):
     assert summary["btc_anchors_verified_against_bitcoin"] == 1
     assert summary["latest_btc_confirmed_seq"] == 1
     assert summary["latest_btc_confirmed_block_height"] == HEIGHT
-    assert summary["latest_btc_confirmed_block_time"] == (
-        datetime.fromtimestamp(BLOCK_TIME, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    )
+    assert summary["latest_btc_confirmed_block_time"] == _block_time(header_hex)
     assert summary["manifest_generated_at"] == _generated_at()
     assert summary["state_result"] == "recorded"
     assert summary["bitcoin_check"] == "checked"
@@ -270,6 +297,8 @@ def test_no_bitcoin_reports_not_checked(tmp_path, capsys):
     assert "bitcoin anchors not checked against Bitcoin" in captured.out
     assert "btc_anchors_verified_against_bitcoin=0" in captured.out
     assert "btc_anchors_verified=" not in captured.out
+    assert f"state_path={tmp_path / 'other-state.json'}" in captured.out
+    assert "public ledger chain verified" in captured.out
 
 
 def test_state_records_then_rejects_truncation_and_rewrite_and_accepts_growth(tmp_path):
@@ -372,3 +401,148 @@ def test_fetch_error_names_height_and_url(monkeypatch):
     with pytest.raises(Exception, match="height=800000") as exc:
         default_fetch_header("https://mempool.space/api", HEIGHT)
     assert "url=https://mempool.space/api/block-height/800000" in str(exc.value)
+
+
+def _harder_than_hash(header_hex: str) -> tuple[str, str]:
+    """Same header with a harder nBits. The new hash is what the API would return."""
+    raw = bytearray(bytes.fromhex(header_hex))
+    raw[72:76] = (0x1C00FFFF).to_bytes(4, "little")
+    harder = bytes(raw).hex()
+    header = parse_block_header(harder)
+    with pytest.raises(CheckProofOfWorkError):
+        CheckProofOfWork(header.GetHash(), header.nBits)
+    return harder, b2lx(header.GetHash())
+
+
+def test_header_hash_mismatch_fails(tmp_path):
+    root, keys, header_hex = _one(tmp_path)
+    with pytest.raises(Exception, match="header hash") as exc:
+        verify_public_ledger(
+            root,
+            str(keys),
+            header_fetcher=_fetcher(header_hex, [], block_hash="ab" * 32),
+            now=NOW,
+        )
+    text = str(exc.value)
+    assert f"height={HEIGHT}" in text
+    assert f"url=https://mempool.space/api/block-height/{HEIGHT}" in text
+    assert "proof of work" not in text
+    assert not (root / "btc_headers.json").exists()
+
+
+def test_header_that_fails_proof_of_work_fails(tmp_path):
+    root, keys, header_hex = _one(tmp_path)
+    harder, block_hash = _harder_than_hash(header_hex)
+    with pytest.raises(Exception, match="proof of work") as exc:
+        verify_public_ledger(
+            root,
+            str(keys),
+            header_fetcher=_fetcher(harder, [], block_hash=block_hash),
+            now=NOW,
+        )
+    text = str(exc.value)
+    assert f"height={HEIGHT}" in text
+    assert f"url=https://mempool.space/api/block-height/{HEIGHT}" in text
+    assert not (root / "btc_headers.json").exists()
+
+
+def test_cached_header_with_a_bad_hash_fails(tmp_path):
+    root, keys, header_hex = _one(tmp_path)
+    (root / "btc_headers.json").write_text(json.dumps({
+        str(HEIGHT): {
+            "block_hash": "00" * 32,
+            "header_hex": header_hex,
+        },
+    }))
+
+    def boom(api, height):
+        raise AssertionError(f"fetched {height}")
+
+    with pytest.raises(Exception, match="header hash") as exc:
+        verify_public_ledger(
+            root,
+            str(keys),
+            header_fetcher=boom,
+            now=NOW,
+        )
+    text = str(exc.value)
+    assert f"height={HEIGHT}" in text
+    assert f"url=https://mempool.space/api/block-height/{HEIGHT}" in text
+    saved = json.loads((root / "btc_headers.json").read_text())
+    assert saved[str(HEIGHT)]["block_hash"] == "00" * 32
+
+
+def test_default_state_path_names_snapshot_1_and_a_fresh_folder_still_fails(tmp_path, _home):
+    signing, keys = _signer(tmp_path)
+    first = _ledger_hash("chain")
+    second = _ledger_hash("chain-2")
+    full = tmp_path / "full"
+    _write_ledger(
+        full,
+        signing,
+        [
+            (1, first, None, False),
+            (2, second, first, False),
+        ],
+        _generated_at(),
+    )
+    summary = verify_public_ledger(full, str(keys), check_bitcoin=False, now=NOW)
+    state = _home / ".audifact-auditor" / f"state-{first[:16]}.json"
+    assert summary["state_result"] == "recorded"
+    assert summary["state_path"] == str(state)
+    assert state.is_file()
+    assert not (full / ".auditor_state.json").exists()
+    assert json.loads(state.read_text())["latest_snapshot_seq"] == 2
+
+    fresh = tmp_path / "fresh"
+    _write_ledger(fresh, signing, [(1, first, None, False)], _generated_at())
+    with pytest.raises(Exception, match="shorter than the saved snapshot seq 2"):
+        verify_public_ledger(fresh, str(keys), check_bitcoin=False, now=NOW)
+    assert json.loads(state.read_text())["latest_snapshot_seq"] == 2
+    assert not (fresh / ".auditor_state.json").exists()
+
+
+def test_truncated_fetch_prints_partial_and_does_not_touch_state(tmp_path, _home, capsys):
+    signing, keys = _signer(tmp_path)
+    root = tmp_path / "partial"
+    ledger_hash = _ledger_hash("partial")
+    _write_ledger(root, signing, [(1, ledger_hash, None, False)], _generated_at())
+    manifest = json.loads((root / "manifest.json").read_text())
+    manifest["truncated_fetch"] = True
+    manifest["source_latest_snapshot_seq"] = 60
+    (root / "manifest.json").write_text(json.dumps(manifest))
+
+    state = _home / ".audifact-auditor" / f"state-{ledger_hash[:16]}.json"
+    state.parent.mkdir(parents=True)
+    state.write_text("{not json")
+    before = state.read_text()
+
+    summary = verify_public_ledger(root, str(keys), check_bitcoin=False, now=NOW)
+    assert summary["state_result"] == "skipped (partial copy)"
+    assert summary["snapshots_checked"] == 1
+    assert summary["truncated_fetch"] is True
+    assert summary["source_latest_snapshot_seq"] == 60
+    assert state.read_text() == before
+
+    code = main(["verify", str(root), "--keys", str(keys), "--no-bitcoin"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "partial copy: checked 1 of 60 snapshots" in out
+    assert "public ledger chain verified" not in out
+    assert "state=skipped (partial copy)" in out
+    assert f"state_path={state}" in out
+    assert state.read_text() == before
+
+
+def test_truncated_fetch_without_source_seq_fails(tmp_path, _home):
+    signing, keys = _signer(tmp_path)
+    root = tmp_path / "partial"
+    ledger_hash = _ledger_hash("partial-missing")
+    _write_ledger(root, signing, [(1, ledger_hash, None, False)], _generated_at())
+    manifest = json.loads((root / "manifest.json").read_text())
+    manifest["truncated_fetch"] = True
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    state = _home / ".audifact-auditor" / f"state-{ledger_hash[:16]}.json"
+    with pytest.raises(Exception, match="source_latest_snapshot_seq"):
+        verify_public_ledger(root, str(keys), check_bitcoin=False, now=NOW)
+    assert not state.exists()

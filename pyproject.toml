@@ -15,6 +15,9 @@ dependencies = [
     "opentimestamps>=0.4.5",
 ]
 
+[project.optional-dependencies]
+event = ["audifact-sdk @ git+https://github.com/audifact/audifact-sdk.git@v0.5.3"]
+
 [project.urls]
 Homepage = "https://github.com/audifact/audifact-auditor"
 Repository = "https://github.com/audifact/audifact-auditor"

@@ -6,10 +6,27 @@ import json
 from pathlib import Path
 
 
-def resolve_state_path(ledger_dir: Path, state_path: str | Path | None) -> Path:
-    if state_path is None:
-        return ledger_dir / ".auditor_state.json"
-    return Path(state_path)
+def state_id(snapshot1_ledger_hash: str) -> str:
+    """First 16 hex characters of snapshot 1's ledger hash. Names the ledger."""
+    text = str(snapshot1_ledger_hash).strip().lower()
+    ident = text[:16]
+    if len(ident) < 16 or any(c not in "0123456789abcdef" for c in ident):
+        raise Exception("snapshot 1 ledger_hash cannot name the state file")
+    return ident
+
+
+def default_state_path(snapshot1_ledger_hash: str) -> Path:
+    """~/.audifact-auditor/state-<id>.json, outside any ledger folder."""
+    return Path.home() / ".audifact-auditor" / f"state-{state_id(snapshot1_ledger_hash)}.json"
+
+
+def resolve_state_path(
+    snapshot1_ledger_hash: str,
+    state_path: str | Path | None,
+) -> Path:
+    if state_path is not None:
+        return Path(state_path)
+    return default_state_path(snapshot1_ledger_hash)
 
 
 def read_state(path: Path) -> dict | None:
