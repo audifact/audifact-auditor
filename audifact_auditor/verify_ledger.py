@@ -23,6 +23,7 @@ from audifact_auditor.signatures import (
 from audifact_auditor.state import (
     check_and_record,
     check_partial_copy,
+    read_state,
     resolve_state_path,
 )
 
@@ -74,16 +75,44 @@ def _check_max_age(generated_at, max_age_hours: float | None, now: datetime) -> 
         )
 
 
+def bitcoin_anchor_sample(
+    latest_seq: int,
+    saved_seq: int | None,
+    all_anchors: bool,
+) -> set[int] | None:
+    """Seqs whose Bitcoin anchors are checked against a block header.
+
+    None means every anchor. Otherwise: the first snapshot, the last snapshot
+    of each block of 100, the newest snapshot, and every snapshot newer than
+    the saved state.
+    """
+    if all_anchors:
+        return None
+    if latest_seq < 1:
+        return set()
+    chosen = {1, latest_seq}
+    block_end = 100
+    while block_end <= latest_seq:
+        chosen.add(block_end)
+        block_end += 100
+    if saved_seq is not None and saved_seq < latest_seq:
+        chosen.update(range(saved_seq + 1, latest_seq + 1))
+    return {seq for seq in chosen if 1 <= seq <= latest_seq}
+
+
 def verify_public_ledger(
     ledger_dir: str | Path,
     keys_source: str,
     *,
     check_bitcoin: bool = True,
     bitcoin_api: str | list[str] | None = None,
-    header_fetcher=default_fetch_header,
+    header_fetcher=None,
     state_path: str | Path | None = None,
     max_age_hours: float | None = None,
     now: datetime | None = None,
+    all_anchors: bool = False,
+    header_workers: int = 4,
+    require_all_explorers: bool = False,
 ) -> dict:
     """
     Verify public_ledger artifacts.
@@ -91,6 +120,8 @@ def verify_public_ledger(
     keys_source: http(s) base URL or path to signing_keys.json
     Returns a summary dict. Raises Exception on first failure.
     """
+    if header_fetcher is None:
+        header_fetcher = default_fetch_header
     ledger_dir = Path(ledger_dir)
     keys = load_keys(keys_source)
     clock = now or datetime.now(timezone.utc)
@@ -119,6 +150,7 @@ def verify_public_ledger(
     btc_anchors_verified = 0
     btc_anchors_verified_against_bitcoin = 0
     confirmed: list[tuple[int, int, int]] = []
+    bitcoin_jobs: list[tuple[int, int, bytes, object]] = []
     hashes_by_seq: dict[int, str] = {}
     header_cache = None
     if check_bitcoin:
@@ -126,6 +158,8 @@ def verify_public_ledger(
             ledger_dir / "btc_headers.json",
             bitcoin_apis(bitcoin_api),
             header_fetcher,
+            workers=header_workers,
+            require_all_explorers=require_all_explorers,
         )
 
     for path in files:
@@ -203,17 +237,7 @@ def verify_public_ledger(
                     btc_anchors_verified += 1
                     if check_bitcoin:
                         digest, attestation = commitments[0]
-                        header = header_cache.header_for(btc_height)
-                        try:
-                            block_time = block_time_for_commitment(
-                                digest, attestation, header
-                            )
-                        except Exception as exc:
-                            raise Exception(
-                                f"snapshot_seq={seq} {exc}"
-                            ) from exc
-                        btc_anchors_verified_against_bitcoin += 1
-                        confirmed.append((seq, btc_height, block_time))
+                        bitcoin_jobs.append((seq, btc_height, digest, attestation))
                 else:
                     raise Exception(
                         f"unknown anchor_type {anchor_type} for snapshot {seq}"
@@ -252,6 +276,23 @@ def verify_public_ledger(
     if not isinstance(snapshot1_hash, str):
         raise Exception("snapshot 1 ledger_hash is missing")
     resolved_state = resolve_state_path(snapshot1_hash, state_path)
+    if check_bitcoin:
+        saved = read_state(resolved_state)
+        saved_seq = None if saved is None else saved["latest_snapshot_seq"]
+        sample = bitcoin_anchor_sample(latest_snapshot_seq, saved_seq, all_anchors)
+        chosen = [
+            job for job in bitcoin_jobs
+            if sample is None or job[0] in sample
+        ]
+        header_cache.prefetch(job[1] for job in chosen)
+        for seq, btc_height, digest, attestation in chosen:
+            header = header_cache.header_for(btc_height)
+            try:
+                block_time = block_time_for_commitment(digest, attestation, header)
+            except Exception as exc:
+                raise Exception(f"snapshot_seq={seq} {exc}") from exc
+            btc_anchors_verified_against_bitcoin += 1
+            confirmed.append((seq, btc_height, block_time))
     truncated = manifest.get("truncated_fetch") is True
     source_latest = manifest.get("source_latest_snapshot_seq")
     if truncated:
@@ -298,6 +339,12 @@ def verify_public_ledger(
         "bitcoin_check": (
             "checked" if check_bitcoin else "not checked against Bitcoin"
         ),
+        "bitcoin_header_mode": (
+            "not checked" if not check_bitcoin
+            else "all anchors" if all_anchors
+            else "sampled"
+        ),
+        "explorer_note": header_cache.explorer_note() if header_cache else None,
         "btc_headers_checked": len(header_cache.checked) if header_cache else 0,
         "btc_anchors_verified_against_bitcoin": btc_anchors_verified_against_bitcoin,
         "latest_btc_confirmed_seq": latest_confirmed_seq,

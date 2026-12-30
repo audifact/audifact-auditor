@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
+
+import requests
 
 from bitcoin.core import (
     CBlockHeader,
@@ -149,9 +152,9 @@ def parse_block_header(header_hex: str) -> CBlockHeader:
         raise Exception(f"could not parse block header: {exc}") from exc
 
 
-def _fetch_text(url: str, height: int) -> str:
+def _fetch_text(url: str, height: int, session=None) -> str:
     try:
-        return read_bytes(url, timeout=30.0).decode().strip()
+        return read_bytes(url, timeout=30.0, session=session).decode().strip()
     except HTTPError as exc:
         raise Exception(
             f"bitcoin header fetch failed height={height} url={url}: {exc}"
@@ -165,9 +168,9 @@ def _fetch_text(url: str, height: int) -> str:
         ) from exc
 
 
-def fetch_block_hash(api: str, height: int) -> str:
+def fetch_block_hash(api: str, height: int, session=None) -> str:
     block_url = height_url(api, height)
-    block_hash = _fetch_text(block_url, height)
+    block_hash = _fetch_text(block_url, height, session)
     if len(block_hash) != 64 or any(c not in "0123456789abcdefABCDEF" for c in block_hash):
         raise Exception(
             f"bitcoin header fetch failed height={height} url={block_url}: "
@@ -176,17 +179,17 @@ def fetch_block_hash(api: str, height: int) -> str:
     return block_hash.lower()
 
 
-def fetch_header_hex(api: str, block_hash: str, height: int) -> str:
+def fetch_header_hex(api: str, block_hash: str, height: int, session=None) -> str:
     header_at = f"{api.rstrip('/')}/block/{block_hash}/header"
-    return _fetch_text(header_at, height)
+    return _fetch_text(header_at, height, session)
 
 
-def default_fetch_header(api: str, height: int) -> dict:
+def default_fetch_header(api: str, height: int, session=None) -> dict:
     """GET {api}/block-height/{h}, then {api}/block/{hash}/header."""
     root = api.rstrip("/")
     block_url = height_url(root, height)
-    block_hash = fetch_block_hash(root, height)
-    header_hex = fetch_header_hex(root, block_hash, height)
+    block_hash = fetch_block_hash(root, height, session)
+    header_hex = fetch_header_hex(root, block_hash, height, session)
     header = parse_block_header(header_hex)
     record = {"block_hash": block_hash, "header_hex": header_hex.lower()}
     check_block_header(header, record["block_hash"], height, block_url)
@@ -194,15 +197,43 @@ def default_fetch_header(api: str, height: int) -> dict:
 
 
 class HeaderCache:
-    """One header per height, stored in btc_headers.json. A hit does not fetch."""
+    """One header per height, stored in btc_headers.json.
 
-    def __init__(self, path: Path, api: str | list[str], fetcher=default_fetch_header):
+    A cached header is reused only when its explorer list covers every
+    explorer configured for this run. A missing list is not coverage.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        api: str | list[str],
+        fetcher=default_fetch_header,
+        *,
+        workers: int = 4,
+        require_all_explorers: bool = False,
+    ):
+        if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+            raise Exception("header workers must be at least 1")
         self.path = Path(path)
         self.apis = bitcoin_apis(api)
         self.api = self.apis[0]
         self.fetcher = fetcher
+        self.workers = workers
+        self.require_all_explorers = require_all_explorers
         self.checked: set[int] = set()
+        self.failed_explorers: set[str] = set()
+        self._sessions: dict[str, requests.Session] = {}
         self._data = self._load()
+
+    def explorer_note(self) -> str | None:
+        if not self.failed_explorers:
+            return None
+        failed = sorted(self.failed_explorers)
+        ok = len(self.apis) - len(failed)
+        return (
+            f"checked by {ok} of {len(self.apis)} explorers "
+            f"({', '.join(failed)} failed)"
+        )
 
     def _load(self) -> dict:
         if not self.path.exists():
@@ -222,75 +253,136 @@ class HeaderCache:
         tmp.write_text(payload)
         tmp.replace(self.path)
 
-    def _fetch_record(self, height: int) -> dict:
-        records = []
+    def _covers(self, cached) -> bool:
+        if not isinstance(cached, dict):
+            return False
+        recorded = cached.get("apis")
+        if not isinstance(recorded, list) or not recorded:
+            return False
+        have = {str(item).rstrip("/") for item in recorded}
+        return all(api in have for api in self.apis)
+
+    def _ensure_sessions(self) -> None:
+        if self.fetcher is not default_fetch_header:
+            return
         for api in self.apis:
+            if api in self._sessions:
+                continue
+            session = requests.Session()
+            session.headers["User-Agent"] = "audifact-auditor"
+            adapter = requests.adapters.HTTPAdapter(
+                pool_connections=self.workers,
+                pool_maxsize=self.workers,
+            )
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            self._sessions[api] = session
+
+    def _call_fetcher(self, api: str, height: int):
+        if self.fetcher is default_fetch_header:
+            return self.fetcher(api, height, self._sessions[api])
+        return self.fetcher(api, height)
+
+    def _wrap_error(self, exc: Exception, api: str, height: int) -> Exception:
+        text = str(exc)
+        if f"height={height}" in text and "url=" in text:
+            return exc
+        url = height_url(api, height)
+        return Exception(
+            f"bitcoin header fetch failed height={height} url={url}: {exc}"
+        )
+
+    def prefetch(self, heights) -> None:
+        """Fetch any heights the cache does not already cover. One pool per explorer."""
+        needed = []
+        for height in sorted({int(height) for height in heights}):
+            if not self._covers(self._data.get(str(height))):
+                needed.append(height)
+        if not needed:
+            return
+        self._ensure_sessions()
+        by_api = {api: {} for api in self.apis}
+
+        def one(api: str, height: int):
             try:
-                record = self.fetcher(api, height)
+                return api, height, self._call_fetcher(api, height), None
             except Exception as exc:
-                text = str(exc)
-                if f"height={height}" in text and "url=" in text:
-                    raise
-                url = height_url(api, height)
-                raise Exception(
-                    f"bitcoin header fetch failed height={height} url={url}: {exc}"
-                ) from exc
-            if not isinstance(record, dict) or "header_hex" not in record:
-                url = height_url(api, height)
-                raise Exception(
-                    f"bitcoin header fetch failed height={height} url={url}: "
-                    "response has no header"
-                )
-            records.append((api, record))
-        hashes = []
-        for api, record in records:
-            claimed = str(record.get("block_hash") or "").strip().lower()
-            hashes.append((api, claimed))
-        agreed = hashes[0][1]
-        for api, claimed in hashes[1:]:
-            if claimed != agreed:
-                detail = " ".join(f"{one}={digest}" for one, digest in hashes)
-                raise Exception(
-                    f"bitcoin header check failed height={height}: "
-                    f"block hash disagree {detail}"
-                )
-        # The header bytes come from the first API. Every agreed hash must match them.
-        first_api, first = records[0]
-        return {
-            "block_hash": agreed,
-            "header_hex": first["header_hex"],
-            "apis": [api for api, _record in records],
-            "url": height_url(first_api, height),
-        }
+                return api, height, None, exc
+
+        executors = []
+        futures = []
+        try:
+            for api in self.apis:
+                pool = ThreadPoolExecutor(max_workers=self.workers)
+                executors.append(pool)
+                for height in needed:
+                    futures.append(pool.submit(one, api, height))
+            for future in futures:
+                api, height, record, exc = future.result()
+                by_api[api][height] = (record, exc)
+        finally:
+            for pool in executors:
+                pool.shutdown(wait=True, cancel_futures=True)
+
+        staged = {}
+        noted: set[str] = set()
+        for height in needed:
+            records = []
+            failures = []
+            for api in self.apis:
+                record, exc = by_api[api][height]
+                if exc is not None:
+                    failures.append((api, exc))
+                    continue
+                if not isinstance(record, dict) or "header_hex" not in record:
+                    url = height_url(api, height)
+                    failures.append((api, Exception(
+                        f"bitcoin header fetch failed height={height} url={url}: "
+                        "response has no header"
+                    )))
+                    continue
+                records.append((api, record))
+            if failures and (self.require_all_explorers or not records):
+                api, exc = failures[0]
+                raise self._wrap_error(exc, api, height) from exc
+            hashes = []
+            for api, record in records:
+                claimed = str(record.get("block_hash") or "").strip().lower()
+                hashes.append((api, claimed))
+            agreed = hashes[0][1]
+            for api, claimed in hashes[1:]:
+                if claimed != agreed:
+                    detail = " ".join(f"{one}={digest}" for one, digest in hashes)
+                    raise Exception(
+                        f"bitcoin header check failed height={height}: "
+                        f"block hash disagree {detail}"
+                    )
+            first_api, first = records[0]
+            header = parse_block_header(first["header_hex"])
+            check_block_header(header, agreed, height, height_url(first_api, height))
+            staged[str(height)] = {
+                "block_hash": agreed,
+                "header_hex": str(first["header_hex"]).strip().lower(),
+                "apis": [api for api, _record in records],
+            }
+            noted.update(api for api, _exc in failures)
+        self.failed_explorers.update(noted)
+        self._data.update(staged)
+        self._save()
 
     def header_for(self, height: int) -> CBlockHeader:
+        self.prefetch([height])
         key = str(height)
-        if key not in self._data:
-            record = self._fetch_record(height)
-            header = parse_block_header(record["header_hex"])
-            check_block_header(
-                header,
-                record.get("block_hash"),
-                height,
-                record["url"],
-            )
-            self._data[key] = {
-                "block_hash": str(record.get("block_hash") or "").strip().lower(),
-                "header_hex": record["header_hex"].strip().lower(),
-                "apis": list(record.get("apis") or self.apis),
-            }
-            self._save()
-        else:
-            url = height_url(self.api, height)
-            try:
-                cached = self._data[key]
-                header = parse_block_header(cached["header_hex"])
-            except Exception as exc:
-                raise Exception(
-                    f"bitcoin header cache entry for height {height} is not usable: {exc}"
-                ) from exc
-            block_hash = cached.get("block_hash") if isinstance(cached, dict) else None
-            check_block_header(header, block_hash, height, url)
+        url = height_url(self.api, height)
+        try:
+            cached = self._data[key]
+            header = parse_block_header(cached["header_hex"])
+        except Exception as exc:
+            raise Exception(
+                f"bitcoin header cache entry for height {height} is not usable: {exc}"
+            ) from exc
+        block_hash = cached.get("block_hash") if isinstance(cached, dict) else None
+        check_block_header(header, block_hash, height, url)
         self.checked.add(int(height))
         return header
 

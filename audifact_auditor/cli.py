@@ -43,6 +43,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
             bitcoin_api=args.bitcoin_api,
             state_path=args.state,
             max_age_hours=args.max_age_hours,
+            all_anchors=args.all_anchors,
+            header_workers=args.header_workers,
+            require_all_explorers=args.require_all_explorers,
         )
     except Exception as e:
         _fail(str(e))
@@ -61,11 +64,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
         _ok("bitcoin anchors not checked against Bitcoin")
     else:
         _ok(f"btc_anchors_verified={summary['btc_anchors_verified']}")
+        _ok(f"bitcoin_header_mode={summary['bitcoin_header_mode']}")
     _ok(f"btc_headers_checked={summary['btc_headers_checked']}")
     _ok(
         "btc_anchors_verified_against_bitcoin="
         f"{summary['btc_anchors_verified_against_bitcoin']}"
     )
+    if summary.get("explorer_note"):
+        _ok(summary["explorer_note"])
     _ok(f"latest_btc_confirmed_seq={_shown(summary['latest_btc_confirmed_seq'])}")
     _ok(
         "latest_btc_confirmed_block_height="
@@ -204,6 +210,30 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Fail if manifest generated_at is older than this many hours",
+    )
+    p_verify.add_argument(
+        "--all-anchors",
+        action="store_true",
+        help=(
+            "Check every Bitcoin anchor against its block header. "
+            "The default checks the first snapshot, the last snapshot of "
+            "each block of 100, the newest snapshot, and every snapshot "
+            "newer than the saved state."
+        ),
+    )
+    p_verify.add_argument(
+        "--header-workers",
+        type=int,
+        default=4,
+        help="Parallel header downloads per explorer (default: 4).",
+    )
+    p_verify.add_argument(
+        "--require-all-explorers",
+        action="store_true",
+        help=(
+            "Fail if any configured explorer does not answer. "
+            "The default continues when one explorer fails and another passes."
+        ),
     )
     p_verify.set_defaults(func=cmd_verify)
 

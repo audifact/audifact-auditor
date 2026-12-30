@@ -15,10 +15,16 @@ from opentimestamps.core.op import OpSHA256
 from opentimestamps.core.serialize import BytesSerializationContext
 from opentimestamps.core.timestamp import DetachedTimestampFile, Timestamp
 
-from audifact_auditor.bitcoin import default_fetch_header, parse_block_header
+from audifact_auditor.bitcoin import (
+    DEFAULT_BITCOIN_APIS,
+    HeaderCache,
+    default_fetch_header,
+    parse_block_header,
+)
 from audifact_auditor.cli import main
 from audifact_auditor.signatures import compute_anchor_export_hash
-from audifact_auditor.verify_ledger import verify_public_ledger
+from audifact_auditor.state import read_state, write_state
+from audifact_auditor.verify_ledger import bitcoin_anchor_sample, verify_public_ledger
 
 
 HEIGHT = 800000
@@ -215,9 +221,11 @@ def test_good_proof_and_matching_header_passes(tmp_path):
     assert summary["manifest_generated_at"] == _generated_at()
     assert summary["state_result"] == "recorded"
     assert summary["bitcoin_check"] == "checked"
-    assert calls == [
-        ("https://mempool.space/api", HEIGHT),
+    assert summary["bitcoin_header_mode"] == "sampled"
+    assert summary["explorer_note"] is None
+    assert sorted(calls) == [
         ("https://blockstream.info/api", HEIGHT),
+        ("https://mempool.space/api", HEIGHT),
     ]
 
 
@@ -469,6 +477,7 @@ def test_cached_header_with_a_bad_hash_fails(tmp_path):
         str(HEIGHT): {
             "block_hash": "00" * 32,
             "header_hex": header_hex,
+            "apis": list(DEFAULT_BITCOIN_APIS),
         },
     }))
 
@@ -593,3 +602,223 @@ def test_truncated_fetch_without_source_seq_fails(tmp_path, _home):
     with pytest.raises(Exception, match="source_latest_snapshot_seq"):
         verify_public_ledger(root, str(keys), check_bitcoin=False, now=NOW)
     assert not state.exists()
+
+
+def _three(tmp_path):
+    signing, keys = _signer(tmp_path)
+    first = _ledger_hash("one")
+    second = _ledger_hash("two")
+    third = _ledger_hash("three")
+    root = tmp_path / "ledger"
+    _write_ledger(
+        root,
+        signing,
+        [
+            (1, first, None, False),
+            (2, second, first, True),
+            (3, third, second, False),
+        ],
+        _generated_at(),
+        anchor_counts={1: 1, 2: 1},
+    )
+    header = _header_hex(_good_merkle(_file_digest(first)))
+    return root, keys, header, first, second, third
+
+
+def test_bitcoin_anchor_sample_picks_block_ends_and_new_snapshots():
+    assert bitcoin_anchor_sample(1, None, False) == {1}
+    assert bitcoin_anchor_sample(100, None, False) == {1, 100}
+    assert bitcoin_anchor_sample(250, None, False) == {1, 100, 200, 250}
+    grown = bitcoin_anchor_sample(250, 240, False)
+    assert grown == {1, 100, 200, 250} | set(range(241, 251))
+    assert bitcoin_anchor_sample(250, 250, False) == {1, 100, 200, 250}
+    assert bitcoin_anchor_sample(250, 300, False) == {1, 100, 200, 250}
+    assert bitcoin_anchor_sample(250, None, True) is None
+
+
+def test_sampled_headers_skip_a_middle_anchor_and_a_tampered_snapshot_still_fails(tmp_path):
+    root, keys, header, first, _second, third = _three(tmp_path)
+    calls = []
+    summary = verify_public_ledger(
+        root,
+        str(keys),
+        header_fetcher=_fetcher(header, calls),
+        state_path=tmp_path / "fresh.json",
+        now=NOW,
+    )
+    assert summary["bitcoin_header_mode"] == "sampled"
+    assert summary["bitcoin_anchors"] == 2
+    assert summary["btc_anchors_verified"] == 2
+    assert summary["btc_anchors_verified_against_bitcoin"] == 1
+    assert summary["btc_headers_checked"] == 1
+    assert summary["state_result"] == "recorded"
+    assert sorted(calls) == [
+        ("https://blockstream.info/api", HEIGHT),
+        ("https://mempool.space/api", HEIGHT),
+    ]
+
+    with pytest.raises(Exception, match="does not match block header"):
+        verify_public_ledger(
+            root,
+            str(keys),
+            header_fetcher=_fetcher(header, []),
+            state_path=tmp_path / "all.json",
+            all_anchors=True,
+            now=NOW,
+        )
+
+    saved = tmp_path / "saved-1.json"
+    write_state(saved, 1, first)
+    with pytest.raises(Exception, match="does not match block header"):
+        verify_public_ledger(
+            root,
+            str(keys),
+            header_fetcher=_fetcher(header, []),
+            state_path=saved,
+            now=NOW,
+        )
+    assert read_state(saved)["latest_snapshot_seq"] == 1
+
+    tip = tmp_path / "saved-tip.json"
+    write_state(tip, 3, third)
+    skipped = verify_public_ledger(
+        root,
+        str(keys),
+        header_fetcher=_fetcher(header, []),
+        state_path=tip,
+        now=NOW,
+    )
+    assert skipped["bitcoin_header_mode"] == "sampled"
+    assert skipped["btc_anchors_verified_against_bitcoin"] == 1
+    assert skipped["state_result"] == "matched"
+
+    snap_path = root / "000000000002.json"
+    snap = json.loads(snap_path.read_text())
+    snap["ledger_hash"] = "ab" * 32
+    snap_path.write_text(json.dumps(snap))
+    with pytest.raises(Exception, match="snapshot signature invalid"):
+        verify_public_ledger(
+            root,
+            str(keys),
+            header_fetcher=_fetcher(header, []),
+            state_path=tmp_path / "tamper.json",
+            now=NOW,
+        )
+
+
+def test_all_anchors_checks_every_anchor_on_a_short_chain(tmp_path):
+    root, keys, header_hex = _one(tmp_path)
+    summary = verify_public_ledger(
+        root,
+        str(keys),
+        header_fetcher=_fetcher(header_hex, []),
+        all_anchors=True,
+        state_path=tmp_path / "all-state.json",
+        now=NOW,
+    )
+    assert summary["bitcoin_header_mode"] == "all anchors"
+    assert summary["btc_anchors_verified_against_bitcoin"] == 1
+
+
+def test_cli_prints_sampled_mode_and_one_explorer_note(tmp_path, capsys, monkeypatch):
+    root, keys, header_hex = _one(tmp_path)
+    shown = _display_hash(header_hex)
+
+    def fetch(api, height):
+        del height
+        if "blockstream" in api:
+            raise Exception("down")
+        return {"block_hash": shown, "header_hex": header_hex}
+
+    monkeypatch.setattr("audifact_auditor.verify_ledger.default_fetch_header", fetch)
+    code = main([
+        "verify",
+        str(root),
+        "--keys",
+        str(keys),
+        "--state",
+        str(tmp_path / "cli-state.json"),
+        "--header-workers",
+        "2",
+    ])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "bitcoin_header_mode=sampled" in captured.out
+    assert "checked by 1 of 2 explorers" in captured.out
+    assert "blockstream.info" in captured.out
+    assert "btc_anchors_verified_against_bitcoin=1" in captured.out
+
+
+def test_cli_require_all_explorers_fails_when_one_is_down(tmp_path, capsys, monkeypatch):
+    root, keys, header_hex = _one(tmp_path)
+    shown = _display_hash(header_hex)
+
+    def fetch(api, height):
+        del height
+        if "blockstream" in api:
+            raise Exception("down")
+        return {"block_hash": shown, "header_hex": header_hex}
+
+    monkeypatch.setattr("audifact_auditor.verify_ledger.default_fetch_header", fetch)
+    code = main([
+        "verify",
+        str(root),
+        "--keys",
+        str(keys),
+        "--state",
+        str(tmp_path / "cli-state.json"),
+        "--require-all-explorers",
+    ])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "blockstream.info" in captured.err
+
+
+def test_old_cache_without_an_explorer_list_is_fetched_again(tmp_path):
+    root, keys, header_hex = _one(tmp_path)
+    (root / "btc_headers.json").write_text(json.dumps({
+        str(HEIGHT): {
+            "block_hash": _display_hash(header_hex),
+            "header_hex": header_hex,
+        },
+    }))
+    calls = []
+    summary = verify_public_ledger(
+        root,
+        str(keys),
+        header_fetcher=_fetcher(header_hex, calls),
+        state_path=tmp_path / "old-cache.json",
+        now=NOW,
+    )
+    assert summary["btc_anchors_verified_against_bitcoin"] == 1
+    assert len(calls) == 2
+    saved = json.loads((root / "btc_headers.json").read_text())
+    assert saved[str(HEIGHT)]["apis"] == list(DEFAULT_BITCOIN_APIS)
+
+
+def test_one_session_per_explorer(tmp_path, monkeypatch):
+    header_hex = _header_hex(bytes.fromhex(
+        "5c24b9834d8865fd44e21efb841fcd6735efd673c2fffa209a30e696beacb397"
+    ))
+    block_hash = _display_hash(header_hex)
+    seen = []
+
+    def fake_read(url, **kwargs):
+        session = kwargs.get("session")
+        assert session is not None
+        assert session.headers["User-Agent"] == "audifact-auditor"
+        seen.append(session)
+        if url.endswith("/header"):
+            return header_hex.encode()
+        return block_hash.encode()
+
+    monkeypatch.setattr("audifact_auditor.bitcoin.read_bytes", fake_read)
+    cache = HeaderCache(tmp_path / "btc_headers.json", None, workers=4)
+    cache.prefetch([HEIGHT])
+    assert len(cache._sessions) == 2
+    sessions = list(cache._sessions.values())
+    assert sessions[0] is not sessions[1]
+    assert {id(item) for item in seen} == {id(item) for item in sessions}
+    for session in sessions:
+        adapter = session.get_adapter("https://mempool.space/api")
+        assert adapter._pool_maxsize == 4

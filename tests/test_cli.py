@@ -28,6 +28,27 @@ def test_parser_bitcoin_api_repeats():
     ]
 
 
+def test_parser_header_flags():
+    p = build_parser()
+    args = p.parse_args(["verify", "./public_ledger", "--keys", "keys.json"])
+    assert args.all_anchors is False
+    assert args.header_workers == 4
+    assert args.require_all_explorers is False
+    args = p.parse_args([
+        "verify",
+        "./public_ledger",
+        "--keys",
+        "keys.json",
+        "--all-anchors",
+        "--header-workers",
+        "2",
+        "--require-all-explorers",
+    ])
+    assert args.all_anchors is True
+    assert args.header_workers == 2
+    assert args.require_all_explorers is True
+
+
 def test_parser_fetch():
     p = build_parser()
     args = p.parse_args(["fetch", "./public_ledger", "--max-seq", "5"])

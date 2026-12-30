@@ -96,3 +96,113 @@ def test_one_api_is_used_alone(tmp_path):
     saved = json.loads(path.read_text())
     assert saved[str(HEIGHT)]["apis"] == ["http://127.0.0.1:3000"]
     assert saved[str(HEIGHT)]["block_hash"] == REAL_HASH
+
+
+def _good_record(api, height):
+    del api, height
+    return {"block_hash": REAL_HASH, "header_hex": REAL_HEADER}
+
+
+def test_one_explorer_down_still_passes(tmp_path):
+    def fetch(api, height):
+        if "blockstream" in api:
+            raise Exception("down")
+        return _good_record(api, height)
+
+    path = tmp_path / "btc_headers.json"
+    cache = HeaderCache(path, None, fetch)
+    cache.header_for(HEIGHT)
+    note = cache.explorer_note()
+    assert note is not None
+    assert "checked by 1 of 2 explorers" in note
+    assert "https://blockstream.info/api" in note
+    saved = json.loads(path.read_text())
+    assert saved[str(HEIGHT)]["apis"] == ["https://mempool.space/api"]
+
+
+def test_require_all_explorers_fails_when_one_is_down(tmp_path):
+    def fetch(api, height):
+        if "blockstream" in api:
+            raise Exception("down")
+        return _good_record(api, height)
+
+    path = tmp_path / "btc_headers.json"
+    cache = HeaderCache(path, None, fetch, require_all_explorers=True)
+    with pytest.raises(Exception, match="blockstream.info") as exc:
+        cache.header_for(HEIGHT)
+    assert f"height={HEIGHT}" in str(exc.value)
+    assert not path.exists()
+
+
+def test_a_single_configured_explorer_failure_is_fatal(tmp_path):
+    def fetch(api, height):
+        del api, height
+        raise Exception("down")
+
+    path = tmp_path / "btc_headers.json"
+    cache = HeaderCache(path, "https://mempool.space/api", fetch)
+    with pytest.raises(Exception, match="mempool.space"):
+        cache.header_for(HEIGHT)
+    assert not path.exists()
+
+
+def test_header_workers_below_one_is_rejected(tmp_path):
+    with pytest.raises(Exception, match="header workers must be at least 1"):
+        HeaderCache(tmp_path / "btc_headers.json", None, _good_record, workers=0)
+
+
+def test_explorers_are_fetched_in_parallel(tmp_path):
+    import threading
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fetch(api, height):
+        del api, height
+        barrier.wait()
+        return {"block_hash": REAL_HASH, "header_hex": REAL_HEADER}
+
+    cache = HeaderCache(tmp_path / "btc_headers.json", None, fetch, workers=1)
+    cache.header_for(HEIGHT)
+    assert cache.explorer_note() is None
+
+
+def test_cache_without_apis_and_a_partial_api_list_are_fetched_again(tmp_path):
+    path = tmp_path / "btc_headers.json"
+    path.write_text(json.dumps({
+        str(HEIGHT): {"block_hash": REAL_HASH, "header_hex": REAL_HEADER},
+    }))
+    calls = []
+
+    def fetch(api, height):
+        del height
+        calls.append(api)
+        return {"block_hash": REAL_HASH, "header_hex": REAL_HEADER}
+
+    cache = HeaderCache(path, None, fetch)
+    cache.header_for(HEIGHT)
+    assert sorted(calls) == [
+        "https://blockstream.info/api",
+        "https://mempool.space/api",
+    ]
+    saved = json.loads(path.read_text())
+    assert saved[str(HEIGHT)]["apis"] == [
+        "https://mempool.space/api",
+        "https://blockstream.info/api",
+    ]
+
+    path.write_text(json.dumps({
+        str(HEIGHT): {
+            "block_hash": REAL_HASH,
+            "header_hex": REAL_HEADER,
+            "apis": ["https://mempool.space/api"],
+        },
+    }))
+    calls.clear()
+    cache = HeaderCache(path, None, fetch)
+    cache.header_for(HEIGHT)
+    assert len(calls) == 2
+    saved = json.loads(path.read_text())
+    assert saved[str(HEIGHT)]["apis"] == [
+        "https://mempool.space/api",
+        "https://blockstream.info/api",
+    ]

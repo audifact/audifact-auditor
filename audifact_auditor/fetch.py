@@ -22,6 +22,16 @@ def _write(path: Path, data: bytes) -> None:
     tmp.replace(path)
 
 
+def _length_header(headers) -> int | None:
+    raw = headers.get("Content-Length") if headers is not None else None
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def _content_length(url: str, *, opener, sleep) -> int | None:
     try:
         _body, headers = read_response(
@@ -34,13 +44,7 @@ def _content_length(url: str, *, opener, sleep) -> int | None:
         if exc.code in (405, 501):
             return None
         raise
-    raw = headers.get("Content-Length") if headers is not None else None
-    if raw is None:
-        return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
+    return _length_header(headers)
 
 
 def _download_file(
@@ -53,28 +57,26 @@ def _download_file(
 ) -> str:
     """Return downloaded, skipped, or missing.
 
-    A file already on disk is skipped when its size matches Content-Length.
-    A shorter file is fetched again.
+    HEAD is sent only when a non-empty file is already on disk. A new file
+    is one GET, and its body length is checked against that response.
     """
+    known = None
+    if path.is_file() and path.stat().st_size > 0:
+        try:
+            known = _content_length(url, opener=opener, sleep=sleep)
+        except HTTPError as exc:
+            if optional and exc.code == 404:
+                return "missing"
+            raise
+        if known is not None and known > 0 and path.stat().st_size == known:
+            return "skipped"
     try:
-        length = _content_length(url, opener=opener, sleep=sleep)
+        data, headers = read_response(url, opener=opener, sleep=sleep)
     except HTTPError as exc:
         if optional and exc.code == 404:
             return "missing"
         raise
-    if (
-        path.is_file()
-        and length is not None
-        and length > 0
-        and path.stat().st_size == length
-    ):
-        return "skipped"
-    try:
-        data = read_bytes(url, opener=opener, sleep=sleep)
-    except HTTPError as exc:
-        if optional and exc.code == 404:
-            return "missing"
-        raise
+    length = known if known is not None else _length_header(headers)
     if length is not None and len(data) != length:
         raise Exception(
             f"incomplete download url={url}: got {len(data)} of {length}"
@@ -121,9 +123,14 @@ def safe_extract(archive_bytes: bytes, dest: Path, first_seq: int, last_seq: int
         raise Exception(f"could not open ledger archive: {exc}") from exc
     with archive:
         members = archive.getmembers()
+        seen: set[str] = set()
+        for member in members:
+            if member.name in seen:
+                raise Exception(f"archive member duplicated: {member.name}")
+            seen.add(member.name)
         for member in members:
             _reject_member(member.name, member, expected)
-        found = {member.name for member in members}
+        found = seen
         missing = sorted(expected - found)
         if missing:
             raise Exception(
@@ -181,6 +188,7 @@ def _use_archive(root: str, dest: Path, entry: dict, *, opener, sleep) -> str:
         raise Exception(f"archive index entry is not usable: {name or entry}")
     url = f"{root}/archives/{name}"
     cache_path = dest / "archives" / name
+    reused = False
     data = None
     if cache_path.is_file():
         existing = cache_path.read_bytes()
@@ -189,6 +197,7 @@ def _use_archive(root: str, dest: Path, entry: dict, *, opener, sleep) -> str:
             and hashlib.sha256(existing).hexdigest() == expected_sha
         ):
             data = existing
+            reused = True
     if data is None:
         downloaded = read_bytes(url, opener=opener, sleep=sleep)
         if len(downloaded) != expected_len:
@@ -203,9 +212,10 @@ def _use_archive(root: str, dest: Path, entry: dict, *, opener, sleep) -> str:
                 f"got {digest} expected {expected_sha}"
             )
         data = downloaded
-        _write(cache_path, data)
     safe_extract(data, dest, first_seq, last_seq)
-    return "reused" if cache_path.is_file() and data is not None else "downloaded"
+    if not reused:
+        _write(cache_path, data)
+    return "reused" if reused else "downloaded"
 
 
 def fetch_public_ledger(

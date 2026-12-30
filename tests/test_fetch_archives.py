@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 import pytest
 from nacl.signing import SigningKey
 
-from audifact_auditor.fetch import fetch_public_ledger
+from audifact_auditor.fetch import fetch_public_ledger, safe_extract
 
 
 class _Resp:
@@ -153,6 +153,11 @@ def _gets(site: _Site, suffix: str) -> list[str]:
     return [url for method, url in site.calls if method == "GET" and url.endswith(suffix)]
 
 
+def _methods(site: _Site, path: str) -> list[str]:
+    needle = "/public_ledger/" + path
+    return [method for method, url in site.calls if url.endswith(needle)]
+
+
 def test_archive_sha_mismatch_fails_before_extract(tmp_path, monkeypatch):
     def exploded(*args, **kwargs):
         del args, kwargs
@@ -225,7 +230,7 @@ def test_resume_skips_complete_files_and_refetches_a_truncated_one(tmp_path):
         opener=site.opener,
         sleep=lambda delay: None,
     )
-    assert _gets(site, "/000000000001.json")
+    assert _methods(site, "000000000001.json") == ["GET"]
     assert (dest / "000000000001.json").read_bytes() == first
 
     site.calls.clear()
@@ -235,8 +240,8 @@ def test_resume_skips_complete_files_and_refetches_a_truncated_one(tmp_path):
         opener=site.opener,
         sleep=lambda delay: None,
     )
-    assert _gets(site, "/000000000001.json") == []
-    assert _gets(site, "/000000000002.json") == []
+    assert _methods(site, "000000000001.json") == ["HEAD"]
+    assert _methods(site, "000000000002.json") == ["HEAD"]
     assert summary["snapshots_skipped"] == 2
 
     (dest / "000000000002.json").write_bytes(b"cut")
@@ -247,8 +252,8 @@ def test_resume_skips_complete_files_and_refetches_a_truncated_one(tmp_path):
         opener=site.opener,
         sleep=lambda delay: None,
     )
-    assert len(_gets(site, "/000000000002.json")) == 1
-    assert _gets(site, "/000000000001.json") == []
+    assert _methods(site, "000000000002.json") == ["HEAD", "GET"]
+    assert _methods(site, "000000000001.json") == ["HEAD"]
     assert (dest / "000000000002.json").read_bytes() == second
     assert summary["snapshots_downloaded"] == 1
     assert summary["snapshots_skipped"] == 1
@@ -376,3 +381,90 @@ def test_fetch_strips_truncated_fetch_from_a_served_manifest(tmp_path):
     assert "source_latest_snapshot_seq" not in saved
     assert saved["latest_snapshot_seq"] == 1
     assert (dest / "000000000001.json").read_bytes() == body
+
+
+def _tar_members(members: list[tuple[str, bytes]]) -> bytes:
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        for name, data in members:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mode = 0o644
+            info.type = tarfile.REGTYPE
+            tar.addfile(info, io.BytesIO(data))
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=gz_buf, mode="wb", mtime=0, compresslevel=9) as gz:
+        gz.write(tar_buf.getvalue())
+    return gz_buf.getvalue()
+
+
+def test_duplicate_archive_member_writes_nothing(tmp_path):
+    blob = _tar_members([
+        ("000000000001.json", b"snap"),
+        ("anchors/000000000001.json", b"anchor"),
+        ("ots/000000000001.ots", b"ots"),
+        ("000000000001.json", b"snap-again"),
+    ])
+    extracted = tmp_path / "extract"
+    extracted.mkdir()
+    with pytest.raises(Exception, match="archive member duplicated: 000000000001.json"):
+        safe_extract(blob, extracted, 1, 1)
+    assert list(extracted.iterdir()) == []
+
+    signing = SigningKey.generate()
+    name = "000000000001-000000000001.tar.gz"
+    files = {
+        "manifest.json": _manifest(1, "cd" * 32),
+        "signing_keys.json": _keys_bytes(signing),
+        "archives/index.json": _index(signing, [_entry(name, blob, 1, 1)]),
+        f"archives/{name}": blob,
+    }
+    site = _Site(files)
+    dest = tmp_path / "dest"
+    with pytest.raises(Exception, match="archive member duplicated: 000000000001.json"):
+        fetch_public_ledger(
+            dest,
+            base_url="http://ledger.test",
+            opener=site.opener,
+            sleep=lambda delay: None,
+        )
+    assert not (dest / "000000000001.json").exists()
+    assert not (dest / "anchors").exists()
+    assert not (dest / "ots").exists()
+    assert not (dest / "archives" / name).exists()
+
+
+def test_new_file_is_one_get_and_an_existing_file_is_a_head(tmp_path):
+    signing = SigningKey.generate()
+    body = _snap(1)
+    files = {
+        "manifest.json": _manifest(1, "cd" * 32),
+        "signing_keys.json": _keys_bytes(signing),
+        "000000000001.json": body,
+    }
+    site = _Site(files)
+    dest = tmp_path / "dest"
+    fetch_public_ledger(
+        dest,
+        base_url="http://ledger.test",
+        opener=site.opener,
+        sleep=lambda delay: None,
+    )
+    assert _methods(site, "000000000001.json") == ["GET"]
+    assert (dest / "000000000001.json").read_bytes() == body
+    assert "HEAD" not in [method for method, _url in site.calls]
+
+    site.calls.clear()
+    summary = fetch_public_ledger(
+        dest,
+        base_url="http://ledger.test",
+        opener=site.opener,
+        sleep=lambda delay: None,
+    )
+    assert _methods(site, "000000000001.json") == ["HEAD"]
+    assert summary["snapshots_skipped"] == 1
