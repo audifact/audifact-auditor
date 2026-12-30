@@ -7,6 +7,25 @@ def test_parser_verify():
     assert args.command == "verify"
     assert args.ledger_dir == "./public_ledger"
     assert args.base_url == "https://audifact.io"
+    assert args.bitcoin_api is None
+
+
+def test_parser_bitcoin_api_repeats():
+    p = build_parser()
+    args = p.parse_args([
+        "verify",
+        "./public_ledger",
+        "--keys",
+        "keys.json",
+        "--bitcoin-api",
+        "http://127.0.0.1:3000",
+        "--bitcoin-api",
+        "https://mempool.space/api",
+    ])
+    assert args.bitcoin_api == [
+        "http://127.0.0.1:3000",
+        "https://mempool.space/api",
+    ]
 
 
 def test_parser_fetch():

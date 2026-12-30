@@ -135,7 +135,9 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         return 1
 
     _ok(f"dest={summary['dest']}")
+    _ok(f"archives_used={summary['archives_used']}")
     _ok(f"snapshots_downloaded={summary['snapshots_downloaded']}")
+    _ok(f"snapshots_skipped={summary['snapshots_skipped']}")
     _ok(f"anchors_downloaded={summary['anchors_downloaded']}")
     _ok(f"ots_downloaded={summary['ots_downloaded']}")
     _ok(f"latest_snapshot_seq={summary['latest_snapshot_seq']}")
@@ -175,8 +177,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_verify.add_argument(
         "--bitcoin-api",
-        default="https://mempool.space/api",
-        help="Esplora-style API for block headers (default: https://mempool.space/api)",
+        action="append",
+        default=None,
+        help=(
+            "Esplora-style API for block headers. Repeat for more than one. "
+            "Default: https://mempool.space/api and https://blockstream.info/api. "
+            "One API, such as your own node, is used alone."
+        ),
     )
     p_verify.add_argument(
         "--no-bitcoin",
@@ -227,7 +234,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fetch = sub.add_parser(
         "fetch",
-        help="Download public_ledger/ from a hosted Audifact site",
+        help=(
+            "Download public_ledger/ from a hosted Audifact site. "
+            "Uses sealed archives when the server publishes them."
+        ),
     )
     p_fetch.add_argument(
         "dest",

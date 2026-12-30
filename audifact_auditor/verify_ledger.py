@@ -8,8 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from audifact_auditor.bitcoin import (
-    DEFAULT_BITCOIN_API,
     HeaderCache,
+    bitcoin_apis,
     bitcoin_commitments,
     block_time_for_commitment,
     default_fetch_header,
@@ -20,7 +20,11 @@ from audifact_auditor.signatures import (
     verify_anchor_export_signature,
     verify_snapshot_signature,
 )
-from audifact_auditor.state import check_and_record, resolve_state_path
+from audifact_auditor.state import (
+    check_and_record,
+    check_partial_copy,
+    resolve_state_path,
+)
 
 
 def load_json(path: Path) -> dict:
@@ -75,7 +79,7 @@ def verify_public_ledger(
     keys_source: str,
     *,
     check_bitcoin: bool = True,
-    bitcoin_api: str = DEFAULT_BITCOIN_API,
+    bitcoin_api: str | list[str] | None = None,
     header_fetcher=default_fetch_header,
     state_path: str | Path | None = None,
     max_age_hours: float | None = None,
@@ -120,7 +124,7 @@ def verify_public_ledger(
     if check_bitcoin:
         header_cache = HeaderCache(
             ledger_dir / "btc_headers.json",
-            bitcoin_api,
+            bitcoin_apis(bitcoin_api),
             header_fetcher,
         )
 
@@ -255,8 +259,12 @@ def verify_public_ledger(
             raise Exception(
                 "manifest truncated_fetch is missing source_latest_snapshot_seq"
             )
-        # A short copy must not be recorded as the ledger tip.
-        state_result = "skipped (partial copy)"
+        # Read the saved tip. Do not record this short copy as the ledger.
+        state_result = check_partial_copy(
+            resolved_state,
+            hashes_by_seq,
+            latest_snapshot_seq,
+        )
     else:
         state_result = check_and_record(
             resolved_state,

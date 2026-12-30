@@ -43,6 +43,15 @@ def _home(tmp_path, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def _easy_difficulty_floor(monkeypatch):
+    """These headers are mined at difficulty 1. The real floor is tested apart."""
+    monkeypatch.setattr(
+        "audifact_auditor.bitcoin.required_difficulty",
+        lambda height: 1.0,
+    )
+
+
 def _signer(tmp_path):
     signing = SigningKey.generate()
     public = signing.verify_key.encode().hex()
@@ -206,7 +215,10 @@ def test_good_proof_and_matching_header_passes(tmp_path):
     assert summary["manifest_generated_at"] == _generated_at()
     assert summary["state_result"] == "recorded"
     assert summary["bitcoin_check"] == "checked"
-    assert calls == [("https://mempool.space/api", HEIGHT)]
+    assert calls == [
+        ("https://mempool.space/api", HEIGHT),
+        ("https://blockstream.info/api", HEIGHT),
+    ]
 
 
 def test_tampered_proof_fails(tmp_path):
@@ -246,9 +258,13 @@ def test_header_cache_reused_on_second_run(tmp_path):
     )
     assert first["btc_headers_checked"] == 1
     assert first["btc_anchors_verified_against_bitcoin"] == 2
-    assert len(calls) == 1
+    assert len(calls) == 2
     cached = json.loads((root / "btc_headers.json").read_text())
     assert str(HEIGHT) in cached
+    assert cached[str(HEIGHT)]["apis"] == [
+        "https://mempool.space/api",
+        "https://blockstream.info/api",
+    ]
 
     def boom(api, height):
         raise AssertionError(f"fetched {height}")
@@ -397,7 +413,8 @@ def test_fetch_error_names_height_and_url(monkeypatch):
     def boom(*args, **kwargs):
         raise URLError("timed out")
 
-    monkeypatch.setattr("audifact_auditor.bitcoin.urlopen", boom)
+    monkeypatch.setattr("audifact_auditor.http_retry.urlopen", boom)
+    monkeypatch.setattr("audifact_auditor.http_retry.time.sleep", lambda _delay: None)
     with pytest.raises(Exception, match="height=800000") as exc:
         default_fetch_header("https://mempool.space/api", HEIGHT)
     assert "url=https://mempool.space/api/block-height/800000" in str(exc.value)
@@ -502,7 +519,7 @@ def test_default_state_path_names_snapshot_1_and_a_fresh_folder_still_fails(tmp_
     assert not (fresh / ".auditor_state.json").exists()
 
 
-def test_truncated_fetch_prints_partial_and_does_not_touch_state(tmp_path, _home, capsys):
+def test_truncated_fetch_prints_partial_and_does_not_write_state(tmp_path, _home, capsys):
     signing, keys = _signer(tmp_path)
     root = tmp_path / "partial"
     ledger_hash = _ledger_hash("partial")
@@ -513,8 +530,16 @@ def test_truncated_fetch_prints_partial_and_does_not_touch_state(tmp_path, _home
     (root / "manifest.json").write_text(json.dumps(manifest))
 
     state = _home / ".audifact-auditor" / f"state-{ledger_hash[:16]}.json"
+    summary = verify_public_ledger(root, str(keys), check_bitcoin=False, now=NOW)
+    assert summary["state_result"] == "skipped (partial copy)"
+    assert not state.exists()
+
+    # A saved seq above this copy is not compared, and the file is not rewritten.
     state.parent.mkdir(parents=True)
-    state.write_text("{not json")
+    state.write_text(json.dumps({
+        "latest_snapshot_seq": 80,
+        "latest_ledger_hash": "ab" * 32,
+    }))
     before = state.read_text()
 
     summary = verify_public_ledger(root, str(keys), check_bitcoin=False, now=NOW)
@@ -532,6 +557,28 @@ def test_truncated_fetch_prints_partial_and_does_not_touch_state(tmp_path, _home
     assert "state=skipped (partial copy)" in out
     assert f"state_path={state}" in out
     assert state.read_text() == before
+
+
+def test_partial_copy_fails_when_saved_hash_at_or_below_tip_changed(tmp_path, _home):
+    signing, keys = _signer(tmp_path)
+    root = tmp_path / "partial"
+    ledger_hash = _ledger_hash("partial-changed")
+    _write_ledger(root, signing, [(1, ledger_hash, None, False)], _generated_at())
+    manifest = json.loads((root / "manifest.json").read_text())
+    manifest["truncated_fetch"] = True
+    manifest["source_latest_snapshot_seq"] = 60
+    (root / "manifest.json").write_text(json.dumps(manifest))
+
+    state = _home / ".audifact-auditor" / f"state-{ledger_hash[:16]}.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({
+        "latest_snapshot_seq": 1,
+        "latest_ledger_hash": _ledger_hash("saved-other"),
+    }) + "\n")
+    before = state.read_bytes()
+    with pytest.raises(Exception, match="snapshot 1 ledger_hash changed"):
+        verify_public_ledger(root, str(keys), check_bitcoin=False, now=NOW)
+    assert state.read_bytes() == before
 
 
 def test_truncated_fetch_without_source_seq_fails(tmp_path, _home):

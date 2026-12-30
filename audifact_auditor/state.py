@@ -86,3 +86,28 @@ def check_and_record(
         )
     write_state(path, latest_seq, latest_hash)
     return "matched"
+
+
+def check_partial_copy(
+    path: Path,
+    hashes_by_seq: dict[int, str],
+    latest_seq: int,
+) -> str:
+    """Read the saved tip. Do not write.
+
+    A saved seq above this copy is not compared. A saved seq this copy still
+    has must match. The result stays 'skipped (partial copy)' either way.
+    """
+    saved = read_state(path)
+    if saved is None:
+        return "skipped (partial copy)"
+    saved_seq = saved["latest_snapshot_seq"]
+    if saved_seq > latest_seq:
+        return "skipped (partial copy)"
+    current = hashes_by_seq.get(saved_seq)
+    if current != saved["latest_ledger_hash"]:
+        raise Exception(
+            f"snapshot {saved_seq} ledger_hash changed: "
+            f"saved={saved['latest_ledger_hash']} found={current}"
+        )
+    return "skipped (partial copy)"

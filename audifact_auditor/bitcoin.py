@@ -5,8 +5,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 from bitcoin.core import (
     CBlockHeader,
@@ -14,12 +13,75 @@ from bitcoin.core import (
     CheckProofOfWorkError,
     b2lx,
 )
+from bitcoin.core.serialize import uint256_from_compact
 from opentimestamps.core.notary import BitcoinBlockHeaderAttestation, VerificationError
 from opentimestamps.core.timestamp import DetachedTimestampFile
 import opentimestamps.core.serialize as ots_serialize
 
+from audifact_auditor.http_retry import read_bytes
+
 
 DEFAULT_BITCOIN_API = "https://mempool.space/api"
+DEFAULT_BITCOIN_APIS = (
+    "https://mempool.space/api",
+    "https://blockstream.info/api",
+)
+
+# Refresh each release: python tools/refresh_difficulty_checkpoints.py
+# BEGIN DIFFICULTY CHECKPOINTS
+# height, block hash, nBits. Every 50,000 from 600,000 through the latest
+# checkpoint at or below the chain tip on 2026-12-30 (tip 982279).
+DIFFICULTY_CHECKPOINTS = (
+    (600000, "00000000000000000007316856900e76b4f7a9139cfbfba89842c8d196cd5f91", 0x1715A35C),
+    (650000, "0000000000000000000060e32d547b6ae2ded52aadbc6310808e4ae42b08cc6a", 0x170E92AA),
+    (700000, "0000000000000000000590fc0f3eba193a278534220b2b37e9849e1a770ca959", 0x170F48E4),
+    (750000, "0000000000000000000592a974b1b9f087cb77628bb4a097d5c2c11b3476a58e", 0x1709ED88),
+    (800000, "00000000000000000002a7c4c1e48d76c5a37902165a270156b7a8d72728a054", 0x17053894),
+    (850000, "00000000000000000002a0b5db2a7f8d9087464c2586b546be7bce8eb53b8187", 0x17035D25),
+    (900000, "000000000000000000010538edbfd2d5b809a33dd83f284aeea41c6d0d96968a", 0x17023774),
+    (950000, "000000000000000000010b93c9ea1c29fea277383f0f7d1f26de8b5802e885ff", 0x17020F79),
+)
+# END DIFFICULTY CHECKPOINTS
+
+_GENESIS_NBITS = 0x1D00FFFF
+_FLOOR_BEFORE_CHECKPOINTS = 1e12
+
+
+def bitcoin_apis(bitcoin_api: str | list[str] | None) -> list[str]:
+    """None means both default explorers. One string means that API alone."""
+    if bitcoin_api is None:
+        return [api.rstrip("/") for api in DEFAULT_BITCOIN_APIS]
+    if isinstance(bitcoin_api, str):
+        return [bitcoin_api.rstrip("/")]
+    apis = [str(api).rstrip("/") for api in bitcoin_api if str(api).strip()]
+    if not apis:
+        return [api.rstrip("/") for api in DEFAULT_BITCOIN_APIS]
+    return apis
+
+
+def difficulty_of_bits(nbits: int) -> float:
+    """Bitcoin difficulty: genesis target divided by the compact target."""
+    target = uint256_from_compact(int(nbits))
+    if target <= 0:
+        return float("inf")
+    genesis = uint256_from_compact(_GENESIS_NBITS)
+    return genesis / target
+
+
+def required_difficulty(height: int) -> float:
+    """At least 1/4 of the highest checkpoint at or below this height.
+
+    Below 600,000 the floor is 1e12.
+    """
+    if height < 600_000:
+        return _FLOOR_BEFORE_CHECKPOINTS
+    best_bits = None
+    for checkpoint_height, _block_hash, nbits in DIFFICULTY_CHECKPOINTS:
+        if checkpoint_height <= height:
+            best_bits = nbits
+    if best_bits is None:
+        return _FLOOR_BEFORE_CHECKPOINTS
+    return difficulty_of_bits(best_bits) / 4
 
 
 def bitcoin_commitments(proof_path: Path) -> list[tuple[bytes, BitcoinBlockHeaderAttestation]]:
@@ -65,6 +127,13 @@ def check_block_header(header: CBlockHeader, block_hash: str | None, height: int
             f"bitcoin header check failed height={height} url={url}: "
             f"proof of work: {exc}"
         ) from exc
+    claimed = difficulty_of_bits(header.nBits)
+    required = required_difficulty(height)
+    if claimed < required:
+        raise Exception(
+            f"bitcoin header check failed height={height} url={url}: "
+            f"claimed difficulty {claimed:.6g} is below required difficulty {required:.6g}"
+        )
 
 
 def parse_block_header(header_hex: str) -> CBlockHeader:
@@ -80,36 +149,46 @@ def parse_block_header(header_hex: str) -> CBlockHeader:
         raise Exception(f"could not parse block header: {exc}") from exc
 
 
-def _read_text(url: str, timeout: float = 30.0) -> str:
-    req = Request(url, headers={"User-Agent": "audifact-auditor"})
-    with urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode()
+def _fetch_text(url: str, height: int) -> str:
+    try:
+        return read_bytes(url, timeout=30.0).decode().strip()
+    except HTTPError as exc:
+        raise Exception(
+            f"bitcoin header fetch failed height={height} url={url}: {exc}"
+        ) from exc
+    except Exception as exc:
+        text = str(exc)
+        if f"height={height}" in text and "url=" in text:
+            raise
+        raise Exception(
+            f"bitcoin header fetch failed height={height} url={url}: {exc}"
+        ) from exc
+
+
+def fetch_block_hash(api: str, height: int) -> str:
+    block_url = height_url(api, height)
+    block_hash = _fetch_text(block_url, height)
+    if len(block_hash) != 64 or any(c not in "0123456789abcdefABCDEF" for c in block_hash):
+        raise Exception(
+            f"bitcoin header fetch failed height={height} url={block_url}: "
+            "response is not a block hash"
+        )
+    return block_hash.lower()
+
+
+def fetch_header_hex(api: str, block_hash: str, height: int) -> str:
+    header_at = f"{api.rstrip('/')}/block/{block_hash}/header"
+    return _fetch_text(header_at, height)
 
 
 def default_fetch_header(api: str, height: int) -> dict:
     """GET {api}/block-height/{h}, then {api}/block/{hash}/header."""
     root = api.rstrip("/")
     block_url = height_url(root, height)
-    try:
-        block_hash = _read_text(block_url).strip()
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
-        raise Exception(
-            f"bitcoin header fetch failed height={height} url={block_url}: {exc}"
-        ) from exc
-    if len(block_hash) != 64 or any(c not in "0123456789abcdefABCDEF" for c in block_hash):
-        raise Exception(
-            f"bitcoin header fetch failed height={height} url={block_url}: "
-            "response is not a block hash"
-        )
-    header_at = f"{root}/block/{block_hash}/header"
-    try:
-        header_hex = _read_text(header_at).strip()
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
-        raise Exception(
-            f"bitcoin header fetch failed height={height} url={header_at}: {exc}"
-        ) from exc
+    block_hash = fetch_block_hash(root, height)
+    header_hex = fetch_header_hex(root, block_hash, height)
     header = parse_block_header(header_hex)
-    record = {"block_hash": block_hash.lower(), "header_hex": header_hex.lower()}
+    record = {"block_hash": block_hash, "header_hex": header_hex.lower()}
     check_block_header(header, record["block_hash"], height, block_url)
     return record
 
@@ -117,9 +196,10 @@ def default_fetch_header(api: str, height: int) -> dict:
 class HeaderCache:
     """One header per height, stored in btc_headers.json. A hit does not fetch."""
 
-    def __init__(self, path: Path, api: str, fetcher=default_fetch_header):
+    def __init__(self, path: Path, api: str | list[str], fetcher=default_fetch_header):
         self.path = Path(path)
-        self.api = api.rstrip("/")
+        self.apis = bitcoin_apis(api)
+        self.api = self.apis[0]
         self.fetcher = fetcher
         self.checked: set[int] = set()
         self._data = self._load()
@@ -142,31 +222,62 @@ class HeaderCache:
         tmp.write_text(payload)
         tmp.replace(self.path)
 
-    def header_for(self, height: int) -> CBlockHeader:
-        key = str(height)
-        if key not in self._data:
+    def _fetch_record(self, height: int) -> dict:
+        records = []
+        for api in self.apis:
             try:
-                record = self.fetcher(self.api, height)
+                record = self.fetcher(api, height)
             except Exception as exc:
                 text = str(exc)
                 if f"height={height}" in text and "url=" in text:
                     raise
-                url = f"{self.api}/block-height/{height}"
+                url = height_url(api, height)
                 raise Exception(
                     f"bitcoin header fetch failed height={height} url={url}: {exc}"
                 ) from exc
             if not isinstance(record, dict) or "header_hex" not in record:
-                url = height_url(self.api, height)
+                url = height_url(api, height)
                 raise Exception(
                     f"bitcoin header fetch failed height={height} url={url}: "
                     "response has no header"
                 )
+            records.append((api, record))
+        hashes = []
+        for api, record in records:
+            claimed = str(record.get("block_hash") or "").strip().lower()
+            hashes.append((api, claimed))
+        agreed = hashes[0][1]
+        for api, claimed in hashes[1:]:
+            if claimed != agreed:
+                detail = " ".join(f"{one}={digest}" for one, digest in hashes)
+                raise Exception(
+                    f"bitcoin header check failed height={height}: "
+                    f"block hash disagree {detail}"
+                )
+        # The header bytes come from the first API. Every agreed hash must match them.
+        first_api, first = records[0]
+        return {
+            "block_hash": agreed,
+            "header_hex": first["header_hex"],
+            "apis": [api for api, _record in records],
+            "url": height_url(first_api, height),
+        }
+
+    def header_for(self, height: int) -> CBlockHeader:
+        key = str(height)
+        if key not in self._data:
+            record = self._fetch_record(height)
             header = parse_block_header(record["header_hex"])
-            url = height_url(self.api, height)
-            check_block_header(header, record.get("block_hash"), height, url)
+            check_block_header(
+                header,
+                record.get("block_hash"),
+                height,
+                record["url"],
+            )
             self._data[key] = {
                 "block_hash": str(record.get("block_hash") or "").strip().lower(),
                 "header_hex": record["header_hex"].strip().lower(),
+                "apis": list(record.get("apis") or self.apis),
             }
             self._save()
         else:

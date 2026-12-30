@@ -44,12 +44,21 @@ pip install -e ".[event]"
 ## Quick start
 
 ```bash
-# 1) Download the published public ledger (snapshots + anchors + OTS proofs)
+# 1) Download the published public ledger (snapshots + anchors + OTS proofs).
+#    When the server publishes archives/index.json, each sealed block of
+#    100 snapshots is one tar.gz. The index signature is checked, then
+#    each archive's sha256 and size, before extract. Snapshots after the
+#    last archive are still fetched one file at a time. An older server
+#    with no index is fetched one file at a time.
+#    A file already on disk is skipped when its size is complete. An
+#    archive already downloaded with the right sha256 is reused.
+#    Connection errors, timeouts, 429, and 5xx retry up to 5 times
+#    (waits of 1, 2, 4, and 8 seconds; the wait doubles and stops at 16).
 audifact-auditor fetch ./public_ledger
 
 # Smoke-test with a short chain (optional). This is a partial copy:
-# verify prints "partial copy: checked N of M snapshots" and does not
-# read or write the state file.
+# verify prints "partial copy: checked N of M snapshots".
+# It reads the saved state and does not write it.
 # audifact-auditor fetch ./public_ledger --max-seq 5
 
 # 2) Verify the full tree (keys fetched from the site).
@@ -62,9 +71,11 @@ audifact-auditor verify ./public_ledger --keys ./public_ledger/signing_keys.json
 # Skip the Bitcoin header fetch. Those anchors are not reported as verified.
 # audifact-auditor verify ./public_ledger --keys ./public_ledger/signing_keys.json --no-bitcoin
 
-# Another Esplora-style API, a chosen state file, and a maximum manifest age.
+# Your own node. One API is used alone, which removes explorer trust.
+# Repeat --bitcoin-api to ask more than one. Default is mempool.space
+# and blockstream.info, and those block hashes must agree.
 # audifact-auditor verify ./public_ledger --keys ./public_ledger/signing_keys.json \
-#   --bitcoin-api https://blockstream.info/api \
+#   --bitcoin-api http://127.0.0.1:3000 \
 #   --state /tmp/auditor-state.json \
 #   --max-age-hours 48
 
@@ -88,9 +99,9 @@ Exit code `0` = verified. Non-zero = failure (message on stderr/stdout). A parti
 2. `prev_snapshot_hash` chain and `ledger_hash` present
 3. Ed25519 signature over `ledger_hash` with published signing key
 4. If `anchors/NNNNNNNNNNNN.json` exists: export signature + OTS file digests match `sha256(ledger_hash_bytes)`
-5. Bitcoin anchors (if present): the height in the export matches the OTS proof, then the proof result matches that block's merkle root. The header is fetched by height from `https://mempool.space/api` (or `--bitcoin-api`, any Esplora-style API). The header's own hash must equal the block hash returned for that height, and that hash must meet the header's proof-of-work target. A cached header is checked the same way. Headers are cached in `<ledger>/btc_headers.json`, one fetch per height. `--no-bitcoin` skips the network check and reports those anchors as not checked against Bitcoin.
-6. `manifest.json` tip matches the latest snapshot. The summary prints `generated_at` and the newest Bitcoin-confirmed snapshot seq, block height, and block time (UTC). It does not assume a snapshot schedule. `--max-age-hours N` fails if `generated_at` is older than N hours. Off by default. A fetch stopped with `--max-seq` sets `truncated_fetch`. Verify then prints `partial copy: checked N of M snapshots` (M is `source_latest_snapshot_seq`) instead of `public ledger chain verified`, and it does not read or write the state file.
-7. A state file records the latest snapshot seq and ledger hash. The default path is `~/.audifact-auditor/state-<id>.json`, where `<id>` is the first 16 hex characters of snapshot 1's ledger hash. That names the ledger, not the folder, so a fresh copy is compared with the earlier check. `--state PATH` overrides it. The summary prints the path. The first run records the tip. A later run fails if the chain is shorter than the saved seq, or if that snapshot's ledger hash changed. A longer valid chain passes and updates the state.
+5. Bitcoin anchors (if present): the height in the export matches the OTS proof, then the proof result matches that block's merkle root. The block hash for that height is read from each configured explorer. The default is `https://mempool.space/api` and `https://blockstream.info/api`. If those hashes disagree, verify fails. The header bytes come from the first API. The header hash must equal that block hash, the hash must meet the header's proof-of-work target, and the claimed difficulty must be at least 1/4 of the difficulty of the highest checkpoint at or below the header height. Below height 600,000 the floor is 1e12. A failure names the height, the claimed difficulty, and the required difficulty. The checkpoint table is in `audifact_auditor/bitcoin.py`. Refresh it each release with `python tools/refresh_difficulty_checkpoints.py`. Repeat `--bitcoin-api` for more than one API. One API, such as your own node, is used alone. That removes explorer trust. A cached header is checked the same way, and the cache records which APIs agreed. Headers are cached in `<ledger>/btc_headers.json`. `--no-bitcoin` skips the network check and reports those anchors as not checked against Bitcoin.
+6. `manifest.json` tip matches the latest snapshot. The summary prints `generated_at` and the newest Bitcoin-confirmed snapshot seq, block height, and block time (UTC). It does not assume a snapshot schedule. `--max-age-hours N` fails if `generated_at` is older than N hours. Off by default. A fetch stopped with `--max-seq` sets `truncated_fetch`. Verify then prints `partial copy: checked N of M snapshots` (M is `source_latest_snapshot_seq`) instead of `public ledger chain verified`. It reads the saved state and does not write it. A saved seq above this copy is not compared. A saved seq this copy still has must match. Fetch drops `truncated_fetch` from a downloaded manifest and only sets it for `--max-seq`. Archives are transport only. Verify still checks every snapshot file.
+7. A state file records the latest snapshot seq and ledger hash. The default path is `~/.audifact-auditor/state-<id>.json`, where `<id>` is the first 16 hex characters of snapshot 1's ledger hash. That names the ledger, not the folder, so a fresh copy is compared with the earlier check. `--state PATH` overrides it. The summary prints the path. The first full run records the tip. A later full run fails if the chain is shorter than the saved seq, or if that snapshot's ledger hash changed. A longer valid chain passes and updates the state. A partial copy never updates this file.
 
 ## One event
 
