@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 - 2026-12-30
+
+### Fixed
+
+- `verify` no longer skips a missing anchor export. A gap is allowed only as one contiguous run of the newest snapshots, and only when each of those snapshots has a `created_at` within `--max-pending-anchor-hours` (default 6). A missing or unparseable `created_at` is not pending. Any other gap fails with `anchor export missing for snapshot_seq=N`, and adds `(older than Nh)` when age is the only problem. The summary prints `anchor_exports_pending` on the line after `anchor_exports_checked`. `verify-snapshot` prints `anchor_export=pending` for one recent snapshot with no export, and fails with the same message otherwise. `fetch` still treats a missing export as optional.
+
 ## 0.1.3 - 2026-12-29
 
 ### Added

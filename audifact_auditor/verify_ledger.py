@@ -49,17 +49,93 @@ def _format_block_time(n_time: int) -> str:
     return datetime.fromtimestamp(n_time, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _parse_generated_at(value: str) -> datetime:
+def _parse_timestamp(value: str) -> datetime:
+    """Parse a snapshot or manifest time the same way as generated_at."""
     text = value.strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise Exception(f"manifest generated_at is not a time: {value}") from exc
+    parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+def _parse_generated_at(value: str) -> datetime:
+    try:
+        return _parse_timestamp(value)
+    except (TypeError, ValueError) as exc:
+        raise Exception(f"manifest generated_at is not a time: {value}") from exc
+
+
+def _pending_anchor_limit(hours: float) -> float:
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)):
+        raise Exception("max-pending-anchor-hours must be a number >= 0")
+    value = float(hours)
+    if value < 0 or value != value:
+        raise Exception("max-pending-anchor-hours must be a number >= 0")
+    return value
+
+
+def _hours_label(hours: float) -> str:
+    if float(hours).is_integer():
+        return str(int(hours))
+    return format(float(hours), "g")
+
+
+def _snapshot_created_at(value) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return _parse_timestamp(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def missing_anchor_verdict(
+    seq: int,
+    created_at,
+    now: datetime,
+    max_hours: float,
+) -> str | None:
+    """None when this one snapshot may still be waiting for its export.
+
+    A missing or unparseable created_at is not pending. Age is reported
+    only when the time parsed and is older than the window.
+    """
+    parsed = _snapshot_created_at(created_at)
+    if parsed is None:
+        return f"anchor export missing for snapshot_seq={seq}"
+    if (now - parsed).total_seconds() > float(max_hours) * 3600:
+        return (
+            f"anchor export missing for snapshot_seq={seq} "
+            f"(older than {_hours_label(max_hours)}h)"
+        )
+    return None
+
+
+def _pending_anchor_count(
+    missing: list[tuple[int, object]],
+    latest_seq: int,
+    now: datetime,
+    max_hours: float,
+) -> int:
+    """Allow missing exports only as one contiguous run at the newest end."""
+    if not missing:
+        return 0
+    missing_at = {seq: created for seq, created in missing}
+    suffix: set[int] = set()
+    seq = latest_seq
+    while seq >= 1 and seq in missing_at:
+        suffix.add(seq)
+        seq -= 1
+    for seq, _created in missing:
+        if seq not in suffix:
+            raise Exception(f"anchor export missing for snapshot_seq={seq}")
+    for seq in sorted(suffix):
+        verdict = missing_anchor_verdict(seq, missing_at[seq], now, max_hours)
+        if verdict:
+            raise Exception(verdict)
+    return len(suffix)
 
 
 def _check_max_age(generated_at, max_age_hours: float | None, now: datetime) -> None:
@@ -116,6 +192,7 @@ def verify_public_ledger(
     header_fetcher=None,
     state_path: str | Path | None = None,
     max_age_hours: float | None = None,
+    max_pending_anchor_hours: float = 6,
     now: datetime | None = None,
     all_anchors: bool = False,
     header_workers: int = 4,
@@ -129,6 +206,7 @@ def verify_public_ledger(
     """
     if header_fetcher is None:
         header_fetcher = default_fetch_header
+    max_pending_anchor_hours = _pending_anchor_limit(max_pending_anchor_hours)
     ledger_dir = Path(ledger_dir)
     keys = load_keys(keys_source)
     clock = now or datetime.now(timezone.utc)
@@ -149,6 +227,7 @@ def verify_public_ledger(
     latest_snapshot_file = None
 
     anchor_files_checked = 0
+    missing_anchors: list[tuple[int, object]] = []
     anchors_checked = 0
     anchor_proofs_checked = 0
     anchor_digest_verified = 0
@@ -251,6 +330,8 @@ def verify_public_ledger(
                     )
                 anchors_checked += 1
             anchor_files_checked += 1
+        else:
+            missing_anchors.append((seq, snap.get("created_at")))
 
         prev_ledger_hash = ledger_hash
         hashes_by_seq[seq] = ledger_hash
@@ -260,6 +341,12 @@ def verify_public_ledger(
 
     latest_snapshot_seq = expected_seq - 1
     latest_ledger_hash = prev_ledger_hash
+    anchor_exports_pending = _pending_anchor_count(
+        missing_anchors,
+        latest_snapshot_seq,
+        clock,
+        max_pending_anchor_hours,
+    )
 
     if manifest.get("latest_snapshot_seq") != latest_snapshot_seq:
         raise Exception(
@@ -353,6 +440,7 @@ def verify_public_ledger(
         "latest_snapshot_seq": latest_snapshot_seq,
         "latest_ledger_hash": latest_ledger_hash,
         "anchor_exports_checked": anchor_files_checked,
+        "anchor_exports_pending": anchor_exports_pending,
         "anchors_checked": anchors_checked,
         "anchor_proofs_checked": anchor_proofs_checked,
         "anchor_digest_verified": anchor_digest_verified,

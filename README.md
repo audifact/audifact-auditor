@@ -23,7 +23,7 @@ It is the verify-side counterpart to [audifact-sdk](https://github.com/audifact/
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install "git+https://github.com/audifact/audifact-auditor.git@v0.1.3"
+pip install "git+https://github.com/audifact/audifact-auditor.git@v0.1.4"
 ```
 
 `verify-event` needs the Audifact SDK. That install is optional:
@@ -79,13 +79,22 @@ audifact-auditor verify ./public_ledger --keys ./public_ledger/signing_keys.json
 #   --state /tmp/auditor-state.json \
 #   --max-age-hours 48
 
+# A missing anchor export is pending only as one contiguous run of the
+# newest snapshots, and only when each created_at is within
+# --max-pending-anchor-hours (default 6). The summary prints
+# anchor_exports_pending on the line after anchor_exports_checked.
+# audifact-auditor verify ./public_ledger --keys ./public_ledger/signing_keys.json \
+#   --max-pending-anchor-hours 6
+
 # Header checks are sampled unless --all-anchors is set.
 # --header-workers is the parallel downloads per explorer (default 4).
 # --require-all-explorers fails if any explorer does not answer.
 # audifact-auditor verify ./public_ledger --keys ./public_ledger/signing_keys.json \
 #   --all-anchors --header-workers 4 --require-all-explorers
 
-# Single snapshot
+# Single snapshot. If its anchor export is not published yet and created_at
+# is within --max-pending-anchor-hours (default 6), this prints
+# anchor_export=pending. An older gap fails.
 audifact-auditor verify-snapshot ./public_ledger/000000000002.json \
   --base-url https://audifact.io
 
@@ -104,7 +113,7 @@ Exit code `0` = verified. Non-zero = failure (message on stderr/stdout). A parti
 1. Snapshot files present, sequential `snapshot_seq`, filename `NNNNNNNNNNNN.json`
 2. `prev_snapshot_hash` chain and `ledger_hash` present
 3. Ed25519 signature over `ledger_hash` with published signing key
-4. If `anchors/NNNNNNNNNNNN.json` exists: export signature + OTS file digests match `sha256(ledger_hash_bytes)`
+4. Anchor export `anchors/NNNNNNNNNNNN.json`: export signature, then each OTS file digest matches `sha256(ledger_hash_bytes)`. A missing export is allowed only as one contiguous run of the newest snapshots. Each of those snapshots needs a `created_at` within `--max-pending-anchor-hours` of the check (default 6). A missing or unparseable `created_at` is not pending. Any other gap fails with `anchor export missing for snapshot_seq=N`. When age is the only problem, the message adds `(older than Nh)`. The summary always prints `anchor_exports_checked` and, on the next line, `anchor_exports_pending`.
 5. Bitcoin anchors (if present): the height in the export matches the OTS proof. Every OTS file is checked. Header downloads are sampled, as described under Bitcoin header checks. For each sampled anchor, the proof result must match that block's merkle root. The block hash for that height is read from each configured explorer. The default is `https://mempool.space/api` and `https://blockstream.info/api`. If both answer and those hashes disagree, verify fails. The header bytes come from the first explorer that answered. The header hash must equal that block hash, the hash must meet the header's proof-of-work target, and the claimed difficulty must be at least 1/4 of the difficulty of the highest checkpoint at or below the header height. Below height 600,000 the floor is 1e12. A failure names the height, the claimed difficulty, and the required difficulty. The checkpoint table is in `audifact_auditor/bitcoin.py`. Refresh it each release with `python tools/refresh_difficulty_checkpoints.py`. Repeat `--bitcoin-api` for more than one API. One API, such as your own node, is used alone. That removes explorer trust. A cached header is checked the same way, and the cache records which explorers confirmed it. Headers are cached in `<ledger>/btc_headers.json`. `--no-bitcoin` skips the network check and reports those anchors as not checked against Bitcoin.
 6. `manifest.json` tip matches the latest snapshot. The summary prints `generated_at` and the newest Bitcoin-confirmed snapshot seq, block height, and block time (UTC). That seq is the highest snapshot with a confirmed Bitcoin anchor, including when the ledger tip is not confirmed yet. It does not assume a snapshot schedule. `--max-age-hours N` fails if `generated_at` is older than N hours. Off by default. A fetch stopped with `--max-seq` sets `truncated_fetch`. Verify then prints `partial copy: checked N of M snapshots` (M is `source_latest_snapshot_seq`) instead of `public ledger chain verified`. It reads the saved state and does not write it. A saved seq above this copy is not compared. A saved seq this copy still has must match. Fetch drops `truncated_fetch` from a downloaded manifest and only sets it for `--max-seq`. Archives are transport only. Verify still checks every snapshot file.
 7. A state file records the latest snapshot seq and ledger hash. The default path is `~/.audifact-auditor/state-<id>.json`, where `<id>` is the first 16 hex characters of snapshot 1's ledger hash. That names the ledger, not the folder, so a fresh copy is compared with the earlier check. `--state PATH` overrides it. The summary prints the path. The first full run records the tip. A later full run fails if the chain is shorter than the saved seq, or if that snapshot's ledger hash changed. A longer valid chain passes and updates the state. A partial copy never updates this file.

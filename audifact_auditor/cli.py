@@ -43,6 +43,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             bitcoin_api=args.bitcoin_api,
             state_path=args.state,
             max_age_hours=args.max_age_hours,
+            max_pending_anchor_hours=args.max_pending_anchor_hours,
             all_anchors=args.all_anchors,
             header_workers=args.header_workers,
             require_all_explorers=args.require_all_explorers,
@@ -55,6 +56,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     _ok(f"latest_snapshot_seq={summary['latest_snapshot_seq']}")
     _ok(f"latest_ledger_hash={summary['latest_ledger_hash']}")
     _ok(f"anchor_exports_checked={summary['anchor_exports_checked']}")
+    _ok(f"anchor_exports_pending={summary['anchor_exports_pending']}")
     _ok(f"anchors_checked={summary['anchors_checked']}")
     _ok(f"anchor_proofs_checked={summary['anchor_proofs_checked']}")
     _ok(f"anchor_digest_verified={summary['anchor_digest_verified']}")
@@ -100,7 +102,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_verify_snapshot(args: argparse.Namespace) -> int:
     try:
-        summary = verify_snapshot_file(args.snapshot, _keys_source(args))
+        summary = verify_snapshot_file(
+            args.snapshot,
+            _keys_source(args),
+            max_pending_anchor_hours=args.max_pending_anchor_hours,
+        )
     except Exception as e:
         _fail(str(e))
         return 1
@@ -109,6 +115,8 @@ def cmd_verify_snapshot(args: argparse.Namespace) -> int:
     _ok(f"ledger_hash={summary['ledger_hash']}")
     _ok(f"signing_key={summary['signing_key']}")
     _ok("snapshot signature verified")
+    if summary.get("anchor_export") == "pending":
+        _ok("anchor_export=pending")
     return 0
 
 
@@ -173,7 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_verify.add_argument(
         "ledger_dir",
-        help="Path to public_ledger (snapshots + optional anchors/ots)",
+        help="Path to public_ledger (snapshots, anchor exports, and OTS proofs)",
     )
     p_verify.add_argument(
         "--base-url",
@@ -214,6 +222,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail if manifest generated_at is older than this many hours",
     )
     p_verify.add_argument(
+        "--max-pending-anchor-hours",
+        type=float,
+        default=6,
+        help=(
+            "Missing anchor exports are allowed only as one contiguous run "
+            "of the newest snapshots, and only when each snapshot created_at "
+            "is within this many hours (default: 6)."
+        ),
+    )
+    p_verify.add_argument(
         "--all-anchors",
         action="store_true",
         help=(
@@ -247,6 +265,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("snapshot", help="Path to 00000000000N.json")
     p_snap.add_argument("--base-url", help="Site base URL for signing keys")
     p_snap.add_argument("--keys", help="Path to signing_keys.json")
+    p_snap.add_argument(
+        "--max-pending-anchor-hours",
+        type=float,
+        default=6,
+        help=(
+            "A missing anchor export is pending when the snapshot created_at "
+            "is within this many hours (default: 6). Otherwise verify fails."
+        ),
+    )
     p_snap.set_defaults(func=cmd_verify_snapshot)
 
     p_event = sub.add_parser(

@@ -25,6 +25,7 @@ from audifact_auditor.cli import main
 from audifact_auditor.signatures import compute_anchor_export_hash
 from audifact_auditor.state import read_state, write_state
 from audifact_auditor.verify_ledger import bitcoin_anchor_sample, verify_public_ledger
+from audifact_auditor.verify_snapshot import verify_snapshot_file
 
 
 HEIGHT = 800000
@@ -166,6 +167,7 @@ def _anchor(signing: SigningKey, seq: int, *, count: int = 1) -> dict:
 
 def _write_ledger(
     root, signing, rows, generated_at, *, anchor_counts=None, calendar_seqs=None,
+    created_ats=None,
 ):
     """rows: list of (seq, ledger_hash, prev, direct_proof)."""
     root.mkdir(parents=True, exist_ok=True)
@@ -173,6 +175,7 @@ def _write_ledger(
     (root / "anchors").mkdir(exist_ok=True)
     anchor_counts = anchor_counts or {}
     calendar_seqs = set(calendar_seqs or [])
+    created_ats = created_ats or {}
     for seq, ledger_hash, prev, direct in rows:
         snap = {
             "snapshot_seq": seq,
@@ -180,6 +183,7 @@ def _write_ledger(
             "ledger_hash": ledger_hash,
             "snapshot_signature": _sig(signing, ledger_hash),
             "snapshot_signing_key_id": "k1",
+            "created_at": created_ats.get(seq, generated_at),
         }
         (root / f"{seq:012d}.json").write_text(json.dumps(snap))
         digest = _file_digest(ledger_hash)
@@ -436,6 +440,7 @@ def test_max_age_hours_pass_and_fail(tmp_path):
         signing,
         [(1, _ledger_hash("old"), None, False)],
         old.isoformat(),
+        calendar_seqs={1},
     )
     with pytest.raises(Exception, match="older than 24"):
         verify_public_ledger(
@@ -562,7 +567,13 @@ def test_truncated_fetch_prints_partial_and_does_not_write_state(tmp_path, _home
     signing, keys = _signer(tmp_path)
     root = tmp_path / "partial"
     ledger_hash = _ledger_hash("partial")
-    _write_ledger(root, signing, [(1, ledger_hash, None, False)], _generated_at())
+    _write_ledger(
+        root,
+        signing,
+        [(1, ledger_hash, None, False)],
+        _generated_at(),
+        calendar_seqs={1},
+    )
     manifest = json.loads((root / "manifest.json").read_text())
     manifest["truncated_fetch"] = True
     manifest["source_latest_snapshot_seq"] = 60
@@ -907,3 +918,172 @@ def test_one_session_per_explorer(tmp_path, monkeypatch):
     for session in sessions:
         adapter = session.get_adapter("https://mempool.space/api")
         assert adapter._pool_maxsize == 4
+
+
+def _drop_anchor(root, seq: int) -> None:
+    (root / "anchors" / f"{seq:012d}.json").unlink()
+
+
+def _anchored_chain(tmp_path, hours_ago, *, name="gap", when=None):
+    """Calendar-anchored snapshots. hours_ago is the age of each created_at."""
+    when = when or NOW
+    signing, keys = _signer(tmp_path)
+    rows = []
+    prev = None
+    created = {}
+    for index, age in enumerate(hours_ago, start=1):
+        ledger_hash = _ledger_hash(f"{name}-{index}")
+        rows.append((index, ledger_hash, prev, False))
+        prev = ledger_hash
+        created[index] = (when - timedelta(hours=age)).isoformat()
+    root = tmp_path / name
+    _write_ledger(
+        root,
+        signing,
+        rows,
+        _generated_at(when),
+        calendar_seqs=set(range(1, len(hours_ago) + 1)),
+        created_ats=created,
+    )
+    return root, keys
+
+
+def _verify_gap(root, keys, **extra):
+    return verify_public_ledger(
+        root,
+        str(keys),
+        check_bitcoin=False,
+        state_path=root.parent / f"{root.name}-state.json",
+        now=extra.pop("now", NOW),
+        **extra,
+    )
+
+
+def test_newest_missing_export_is_pending_when_recent(tmp_path):
+    root, keys = _anchored_chain(tmp_path, [1, 1, 1])
+    _drop_anchor(root, 3)
+    summary = _verify_gap(root, keys)
+    assert summary["status"] == "ok"
+    assert summary["snapshots_checked"] == 3
+    assert summary["anchor_exports_pending"] == 1
+    assert summary["anchor_exports_checked"] == summary["snapshots_checked"] - 1
+
+
+def test_missing_export_in_the_middle_names_that_seq(tmp_path):
+    root, keys = _anchored_chain(tmp_path, [1, 1, 1, 1])
+    _drop_anchor(root, 2)
+    with pytest.raises(Exception) as exc:
+        _verify_gap(root, keys)
+    assert str(exc.value) == "anchor export missing for snapshot_seq=2"
+
+
+def test_newest_missing_export_older_than_six_hours_fails(tmp_path):
+    root, keys = _anchored_chain(tmp_path, [1, 1, 10])
+    _drop_anchor(root, 3)
+    with pytest.raises(Exception) as exc:
+        _verify_gap(root, keys)
+    assert str(exc.value) == (
+        "anchor export missing for snapshot_seq=3 (older than 6h)"
+    )
+
+
+def test_twelve_hour_window_allows_a_ten_hour_old_tip(tmp_path, capsys):
+    when = datetime.now(timezone.utc)
+    root, keys = _anchored_chain(tmp_path, [1, 1, 10], when=when)
+    _drop_anchor(root, 3)
+    summary = _verify_gap(root, keys, max_pending_anchor_hours=12, now=when)
+    assert summary["anchor_exports_pending"] == 1
+    assert summary["anchor_exports_checked"] == 2
+    code = main([
+        "verify",
+        str(root),
+        "--keys",
+        str(keys),
+        "--no-bitcoin",
+        "--state",
+        str(tmp_path / "cli-twelve.json"),
+        "--max-pending-anchor-hours",
+        "12",
+    ])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "anchor_exports_pending=1" in out
+    assert "public ledger chain verified" in out
+
+
+def test_two_newest_missing_exports_are_pending_when_recent(tmp_path):
+    root, keys = _anchored_chain(tmp_path, [1, 1, 1])
+    _drop_anchor(root, 2)
+    _drop_anchor(root, 3)
+    summary = _verify_gap(root, keys)
+    assert summary["anchor_exports_pending"] == 2
+    assert summary["anchor_exports_checked"] == 1
+    assert summary["snapshots_checked"] == 3
+
+
+def test_missing_export_before_a_present_newest_fails(tmp_path):
+    root, keys = _anchored_chain(tmp_path, [1, 1])
+    _drop_anchor(root, 1)
+    with pytest.raises(Exception) as exc:
+        _verify_gap(root, keys)
+    assert str(exc.value) == "anchor export missing for snapshot_seq=1"
+
+
+def test_verify_snapshot_pending_when_the_export_is_recent(tmp_path, capsys):
+    when = datetime.now(timezone.utc)
+    root, keys = _anchored_chain(tmp_path, [1], name="one", when=when)
+    path = root / "000000000001.json"
+    present = verify_snapshot_file(path, str(keys), now=when)
+    assert present["status"] == "ok"
+    assert present["snapshot_seq"] == 1
+    assert "anchor_export" not in present
+    _drop_anchor(root, 1)
+    summary = verify_snapshot_file(path, str(keys), now=when)
+    assert summary["anchor_export"] == "pending"
+    assert summary["status"] == "ok"
+    assert summary["signing_key"] == present["signing_key"]
+    code = main([
+        "verify-snapshot",
+        str(path),
+        "--keys",
+        str(keys),
+    ])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert out.index("snapshot signature verified") < out.index("anchor_export=pending")
+    assert "snapshot_seq=1" in out
+
+
+def test_verify_snapshot_stale_missing_export_fails(tmp_path, capsys):
+    root, keys = _anchored_chain(tmp_path, [10], name="stale-snap")
+    path = root / "000000000001.json"
+    _drop_anchor(root, 1)
+    with pytest.raises(Exception) as exc:
+        verify_snapshot_file(path, str(keys), now=NOW)
+    assert str(exc.value) == (
+        "anchor export missing for snapshot_seq=1 (older than 6h)"
+    )
+    code = main(["verify-snapshot", str(path), "--keys", str(keys)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "anchor export missing for snapshot_seq=1 (older than 6h)" in err
+
+
+def test_cli_prints_anchor_exports_pending_on_a_full_ledger(tmp_path, capsys):
+    root, keys, _header = _one(tmp_path)
+    code = main([
+        "verify",
+        str(root),
+        "--keys",
+        str(keys),
+        "--state",
+        str(tmp_path / "full-state.json"),
+        "--no-bitcoin",
+    ])
+    out = capsys.readouterr().out
+    assert code == 0
+    checked = out.index("anchor_exports_checked=")
+    pending = out.index("anchor_exports_pending=0")
+    anchors = out.index("anchors_checked=")
+    assert checked < pending < anchors
+    assert "public ledger chain verified" in out

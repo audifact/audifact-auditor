@@ -8,6 +8,7 @@ def test_parser_verify():
     assert args.ledger_dir == "./public_ledger"
     assert args.base_url == "https://audifact.io"
     assert args.bitcoin_api is None
+    assert args.max_pending_anchor_hours == 6
 
 
 def test_parser_bitcoin_api_repeats():
@@ -47,6 +48,30 @@ def test_parser_header_flags():
     assert args.all_anchors is True
     assert args.header_workers == 2
     assert args.require_all_explorers is True
+
+
+def test_parser_pending_anchor_hours():
+    p = build_parser()
+    verify = p.parse_args([
+        "verify",
+        "./public_ledger",
+        "--keys",
+        "keys.json",
+        "--max-pending-anchor-hours",
+        "12",
+    ])
+    assert verify.max_pending_anchor_hours == 12
+    snap = p.parse_args(["verify-snapshot", "000000000001.json", "--keys", "keys.json"])
+    assert snap.max_pending_anchor_hours == 6
+    snap = p.parse_args([
+        "verify-snapshot",
+        "000000000001.json",
+        "--keys",
+        "keys.json",
+        "--max-pending-anchor-hours",
+        "12",
+    ])
+    assert snap.max_pending_anchor_hours == 12
 
 
 def test_parser_fetch():
