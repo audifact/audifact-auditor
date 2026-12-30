@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
+from audifact_auditor.bitcoin import (
+    DEFAULT_BITCOIN_API,
+    HeaderCache,
+    bitcoin_commitments,
+    block_time_for_commitment,
+    default_fetch_header,
+)
 from audifact_auditor.keys import load_keys
-from audifact_auditor.ots import bitcoin_timestamp_status, load_ots_digest
+from audifact_auditor.ots import load_ots_digest
 from audifact_auditor.signatures import (
     verify_anchor_export_signature,
     verify_snapshot_signature,
 )
+from audifact_auditor.state import check_and_record, resolve_state_path
 
 
 def load_json(path: Path) -> dict:
@@ -31,7 +40,47 @@ def resolve_public_proof_file(ledger_dir: Path, proof_path: str) -> Path:
     return proof_file
 
 
-def verify_public_ledger(ledger_dir: str | Path, keys_source: str) -> dict:
+def _format_block_time(n_time: int) -> str:
+    return datetime.fromtimestamp(n_time, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_generated_at(value: str) -> datetime:
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise Exception(f"manifest generated_at is not a time: {value}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _check_max_age(generated_at, max_age_hours: float | None, now: datetime) -> None:
+    if max_age_hours is None:
+        return
+    if not generated_at:
+        raise Exception("manifest generated_at is missing")
+    age = now - _parse_generated_at(str(generated_at))
+    limit_seconds = float(max_age_hours) * 3600
+    if age.total_seconds() > limit_seconds:
+        raise Exception(
+            f"manifest generated_at {generated_at} is older than {max_age_hours} hours"
+        )
+
+
+def verify_public_ledger(
+    ledger_dir: str | Path,
+    keys_source: str,
+    *,
+    check_bitcoin: bool = True,
+    bitcoin_api: str = DEFAULT_BITCOIN_API,
+    header_fetcher=default_fetch_header,
+    state_path: str | Path | None = None,
+    max_age_hours: float | None = None,
+    now: datetime | None = None,
+) -> dict:
     """
     Verify public_ledger artifacts.
 
@@ -40,6 +89,7 @@ def verify_public_ledger(ledger_dir: str | Path, keys_source: str) -> dict:
     """
     ledger_dir = Path(ledger_dir)
     keys = load_keys(keys_source)
+    clock = now or datetime.now(timezone.utc)
 
     manifest_path = ledger_dir / "manifest.json"
     if not manifest_path.exists():
@@ -63,6 +113,16 @@ def verify_public_ledger(ledger_dir: str | Path, keys_source: str) -> dict:
     calendar_anchors_found = 0
     bitcoin_anchors_found = 0
     btc_anchors_verified = 0
+    btc_anchors_verified_against_bitcoin = 0
+    confirmed: list[tuple[int, int, int]] = []
+    hashes_by_seq: dict[int, str] = {}
+    header_cache = None
+    if check_bitcoin:
+        header_cache = HeaderCache(
+            ledger_dir / "btc_headers.json",
+            bitcoin_api,
+            header_fetcher,
+        )
 
     for path in files:
         snap = load_json(path)
@@ -129,14 +189,27 @@ def verify_public_ledger(ledger_dir: str | Path, keys_source: str) -> dict:
                         raise Exception(
                             f"invalid bitcoin block height for snapshot {seq}"
                         )
-                    proof_status = bitcoin_timestamp_status(proof_file)
-                    proof_height = proof_status.get("bitcoin_block")
+                    commitments = bitcoin_commitments(proof_file)
+                    proof_height = commitments[0][1].height if commitments else None
                     if proof_height != btc_height:
                         raise Exception(
                             f"bitcoin anchor proof mismatch snapshot_seq={seq} "
                             f"export_height={btc_height} proof_height={proof_height}"
                         )
                     btc_anchors_verified += 1
+                    if check_bitcoin:
+                        digest, attestation = commitments[0]
+                        header = header_cache.header_for(btc_height)
+                        try:
+                            block_time = block_time_for_commitment(
+                                digest, attestation, header
+                            )
+                        except Exception as exc:
+                            raise Exception(
+                                f"snapshot_seq={seq} {exc}"
+                            ) from exc
+                        btc_anchors_verified_against_bitcoin += 1
+                        confirmed.append((seq, btc_height, block_time))
                 else:
                     raise Exception(
                         f"unknown anchor_type {anchor_type} for snapshot {seq}"
@@ -145,6 +218,7 @@ def verify_public_ledger(ledger_dir: str | Path, keys_source: str) -> dict:
             anchor_files_checked += 1
 
         prev_ledger_hash = ledger_hash
+        hashes_by_seq[seq] = ledger_hash
         latest_snapshot_file = expected_filename
         expected_seq += 1
         checked += 1
@@ -167,6 +241,26 @@ def verify_public_ledger(ledger_dir: str | Path, keys_source: str) -> dict:
     if manifest.get("latest_ledger_hash") != latest_ledger_hash:
         raise Exception("manifest latest_ledger_hash mismatch")
 
+    generated_at = manifest.get("generated_at")
+    _check_max_age(generated_at, max_age_hours, clock)
+
+    state_result = check_and_record(
+        resolve_state_path(ledger_dir, state_path),
+        hashes_by_seq,
+        latest_snapshot_seq,
+        latest_ledger_hash,
+    )
+
+    latest_confirmed_seq = None
+    latest_confirmed_height = None
+    latest_confirmed_time = None
+    if confirmed:
+        newest_seq = max(item[0] for item in confirmed)
+        on_newest = [item for item in confirmed if item[0] == newest_seq]
+        _, latest_confirmed_height, raw_time = max(on_newest, key=lambda item: item[2])
+        latest_confirmed_seq = newest_seq
+        latest_confirmed_time = _format_block_time(raw_time)
+
     return {
         "status": "ok",
         "snapshots_checked": checked,
@@ -179,4 +273,14 @@ def verify_public_ledger(ledger_dir: str | Path, keys_source: str) -> dict:
         "calendar_anchors": calendar_anchors_found,
         "bitcoin_anchors": bitcoin_anchors_found,
         "btc_anchors_verified": btc_anchors_verified,
+        "bitcoin_check": (
+            "checked" if check_bitcoin else "not checked against Bitcoin"
+        ),
+        "btc_headers_checked": len(header_cache.checked) if header_cache else 0,
+        "btc_anchors_verified_against_bitcoin": btc_anchors_verified_against_bitcoin,
+        "latest_btc_confirmed_seq": latest_confirmed_seq,
+        "latest_btc_confirmed_block_height": latest_confirmed_height,
+        "latest_btc_confirmed_block_time": latest_confirmed_time,
+        "manifest_generated_at": generated_at,
+        "state_result": state_result,
     }

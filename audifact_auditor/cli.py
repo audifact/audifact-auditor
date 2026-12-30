@@ -28,9 +28,20 @@ def _keys_source(args: argparse.Namespace) -> str:
     raise SystemExit(2)
 
 
+def _shown(value) -> str:
+    return "none" if value is None else str(value)
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     try:
-        summary = verify_public_ledger(args.ledger_dir, _keys_source(args))
+        summary = verify_public_ledger(
+            args.ledger_dir,
+            _keys_source(args),
+            check_bitcoin=not args.no_bitcoin,
+            bitcoin_api=args.bitcoin_api,
+            state_path=args.state,
+            max_age_hours=args.max_age_hours,
+        )
     except Exception as e:
         _fail(str(e))
         return 1
@@ -44,7 +55,26 @@ def cmd_verify(args: argparse.Namespace) -> int:
     _ok(f"anchor_digest_verified={summary['anchor_digest_verified']}")
     _ok(f"calendar_anchors={summary['calendar_anchors']}")
     _ok(f"bitcoin_anchors={summary['bitcoin_anchors']}")
-    _ok(f"btc_anchors_verified={summary['btc_anchors_verified']}")
+    if summary["bitcoin_check"] == "not checked against Bitcoin":
+        _ok("bitcoin anchors not checked against Bitcoin")
+    else:
+        _ok(f"btc_anchors_verified={summary['btc_anchors_verified']}")
+    _ok(f"btc_headers_checked={summary['btc_headers_checked']}")
+    _ok(
+        "btc_anchors_verified_against_bitcoin="
+        f"{summary['btc_anchors_verified_against_bitcoin']}"
+    )
+    _ok(f"latest_btc_confirmed_seq={_shown(summary['latest_btc_confirmed_seq'])}")
+    _ok(
+        "latest_btc_confirmed_block_height="
+        f"{_shown(summary['latest_btc_confirmed_block_height'])}"
+    )
+    _ok(
+        "latest_btc_confirmed_block_time="
+        f"{_shown(summary['latest_btc_confirmed_block_time'])}"
+    )
+    _ok(f"manifest_generated_at={_shown(summary['manifest_generated_at'])}")
+    _ok(f"state={summary['state_result']}")
     _ok("manifest verified")
     _ok("public ledger chain verified")
     return 0
@@ -113,6 +143,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument(
         "--keys",
         help="Path to signing_keys.json (offline)",
+    )
+    p_verify.add_argument(
+        "--bitcoin-api",
+        default="https://mempool.space/api",
+        help="Esplora-style API for block headers (default: https://mempool.space/api)",
+    )
+    p_verify.add_argument(
+        "--no-bitcoin",
+        action="store_true",
+        help="Skip the Bitcoin header check. Anchors are not reported as verified.",
+    )
+    p_verify.add_argument(
+        "--state",
+        default=None,
+        help="Path for the saved tip (default: <ledger>/.auditor_state.json)",
+    )
+    p_verify.add_argument(
+        "--max-age-hours",
+        type=float,
+        default=None,
+        help="Fail if manifest generated_at is older than this many hours",
     )
     p_verify.set_defaults(func=cmd_verify)
 

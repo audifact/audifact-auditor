@@ -23,13 +23,12 @@ It is the verify-side counterpart to [audifact-sdk](https://github.com/audifact/
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install "git+https://github.com/audifact/audifact-auditor.git@v0.1.2"
+pip install "git+https://github.com/audifact/audifact-auditor.git@v0.1.3"
 ```
 
-Local (monorepo nested checkout):
+From a checkout:
 
 ```bash
-cd auditor
 pip install -e .
 ```
 
@@ -42,11 +41,21 @@ audifact-auditor fetch ./public_ledger
 # Smoke-test with a short chain (optional):
 # audifact-auditor fetch ./public_ledger --max-seq 5
 
-# 2) Verify the full tree (keys fetched from the site)
+# 2) Verify the full tree (keys fetched from the site).
+#    Bitcoin anchors are checked against block headers.
 audifact-auditor verify ./public_ledger --base-url https://audifact.io
 
 # Offline keys (also included in the fetch)
 audifact-auditor verify ./public_ledger --keys ./public_ledger/signing_keys.json
+
+# Skip the Bitcoin header fetch. Those anchors are not reported as verified.
+# audifact-auditor verify ./public_ledger --keys ./public_ledger/signing_keys.json --no-bitcoin
+
+# Another Esplora-style API, a chosen state file, and a maximum manifest age.
+# audifact-auditor verify ./public_ledger --keys ./public_ledger/signing_keys.json \
+#   --bitcoin-api https://blockstream.info/api \
+#   --state /tmp/auditor-state.json \
+#   --max-age-hours 48
 
 # Single snapshot
 audifact-auditor verify-snapshot ./public_ledger/000000000002.json \
@@ -63,8 +72,9 @@ Exit code `0` = verified. Non-zero = failure (message on stderr/stdout).
 2. `prev_snapshot_hash` chain and `ledger_hash` present
 3. Ed25519 signature over `ledger_hash` with published signing key
 4. If `anchors/NNNNNNNNNNNN.json` exists: export signature + OTS file digests match `sha256(ledger_hash_bytes)`
-5. Bitcoin anchors (if present): height in export matches OTS tree
-6. `manifest.json` tip matches latest snapshot
+5. Bitcoin anchors (if present): the height in the export matches the OTS proof, then the proof result matches that block's merkle root. The header is fetched by height from `https://mempool.space/api` (or `--bitcoin-api`, any Esplora-style API). Headers are cached in `<ledger>/btc_headers.json`, one fetch per height. `--no-bitcoin` skips the network check and reports those anchors as not checked against Bitcoin.
+6. `manifest.json` tip matches the latest snapshot. The summary prints `generated_at` and the newest Bitcoin-confirmed snapshot seq, block height, and block time (UTC). It does not assume a snapshot schedule. `--max-age-hours N` fails if `generated_at` is older than N hours. Off by default.
+7. A state file (`<ledger>/.auditor_state.json`, or `--state PATH`) records the latest snapshot seq and ledger hash. The first run records it. A later run fails if the chain is shorter than the saved seq, or if that snapshot's ledger hash changed. A longer valid chain passes and updates the state.
 
 ## Not in scope (v0.1)
 

@@ -65,12 +65,24 @@ def test_no_app_imports():
     import audifact_auditor
     import audifact_auditor.cli as cli
     import audifact_auditor.keys as keys
+    import audifact_auditor.bitcoin as bitcoin
     import audifact_auditor.ots as ots
     import audifact_auditor.signatures as signatures
+    import audifact_auditor.state as state
     import audifact_auditor.verify_ledger as verify_ledger
     import audifact_auditor.verify_snapshot as verify_snapshot
 
-    for mod in (audifact_auditor, cli, keys, ots, signatures, verify_ledger, verify_snapshot):
+    for mod in (
+        audifact_auditor,
+        cli,
+        keys,
+        bitcoin,
+        ots,
+        signatures,
+        state,
+        verify_ledger,
+        verify_snapshot,
+    ):
         for name in dir(mod):
             pass  # load only
         src = getattr(mod, "__file__", "") or ""
