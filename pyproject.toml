@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-event = ["audifact-sdk @ git+https://github.com/audifact/audifact-sdk.git@v0.5.3"]
+event = ["audifact-sdk @ git+https://github.com/audifact/audifact-sdk.git@v0.6.0"]
 
 [project.urls]
 Homepage = "https://github.com/audifact/audifact-auditor"

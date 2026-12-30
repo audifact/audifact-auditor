@@ -10,7 +10,7 @@
 - The state file defaults to `~/.audifact-auditor/state-<id>.json`, where `<id>` is the first 16 hex characters of snapshot 1's ledger hash. `--state PATH` overrides it. The summary prints the path. A later full run fails if the chain is shorter, or if that snapshot's ledger hash changed. A fresh copy of the same ledger uses the same file.
 - A `--max-seq` fetch is a partial copy. Verify prints `partial copy: checked N of M snapshots`. It reads the saved state and does not write it. A saved seq above this copy is not compared. A saved seq this copy still has must match. Fetch drops `truncated_fetch` from a downloaded manifest and only sets it for `--max-seq`.
 - `--max-age-hours N` fails if `manifest.json` `generated_at` is older than N hours. Off by default. The summary prints `generated_at` and the newest Bitcoin-confirmed block time. It does not assume a snapshot schedule.
-- `verify-event` checks one event. The SDK is an optional extra: `pip install "audifact-auditor[event]"` (audifact-sdk v0.5.3).
+- `verify-event` checks one event. The SDK is an optional extra: `pip install "audifact-auditor[event]"` (audifact-sdk v0.6.0).
 
 ## 0.1.2
 

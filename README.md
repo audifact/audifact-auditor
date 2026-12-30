@@ -32,7 +32,7 @@ pip install "git+https://github.com/audifact/audifact-auditor.git@v0.1.3"
 pip install "audifact-auditor[event]"
 ```
 
-The `event` extra installs `audifact-sdk` v0.5.3.
+The `event` extra installs `audifact-sdk` v0.6.0.
 
 From a checkout:
 
