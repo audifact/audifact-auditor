@@ -206,3 +206,58 @@ def test_cache_without_apis_and_a_partial_api_list_are_fetched_again(tmp_path):
         "https://mempool.space/api",
         "https://blockstream.info/api",
     ]
+
+
+def test_explorer_note_is_per_height_and_counts_every_explorer(tmp_path):
+    apis = [
+        "https://mempool.space/api",
+        "https://blockstream.info/api",
+        "https://explorer.example/api",
+    ]
+    down = {
+        800000: "https://mempool.space/api",
+        800001: "https://blockstream.info/api",
+        800002: "https://explorer.example/api",
+    }
+
+    def fetch(api, height):
+        if down.get(height) == api:
+            raise Exception("down")
+        return {"block_hash": REAL_HASH, "header_hex": REAL_HEADER}
+
+    path = tmp_path / "btc_headers.json"
+    cache = HeaderCache(path, apis, fetch)
+    for height in (800000, 800001, 800002, 800003):
+        cache.header_for(height)
+    note = cache.explorer_note()
+    assert note is not None
+    assert "checked by 1 of 3" not in note
+    assert "checked by 0 of 3" not in note
+    lines = note.splitlines()
+    assert lines == [
+        "checked by 2 of 3 explorers "
+        "(https://mempool.space/api failed) height=800000",
+        "checked by 2 of 3 explorers "
+        "(https://blockstream.info/api failed) height=800001",
+        "checked by 2 of 3 explorers "
+        "(https://explorer.example/api failed) height=800002",
+    ]
+    cache.header_for(800000)
+    assert cache.explorer_note().count("height=800000") == 1
+    saved = json.loads(path.read_text())
+    assert "800003" in saved
+    assert saved["800003"]["apis"] == apis
+
+
+def test_a_later_total_failure_discards_an_earlier_partial_note(tmp_path):
+    def fetch(api, height):
+        if height == 800001 or "blockstream" in api:
+            raise Exception("down")
+        return _good_record(api, height)
+
+    path = tmp_path / "btc_headers.json"
+    cache = HeaderCache(path, None, fetch)
+    with pytest.raises(Exception, match="height=800001"):
+        cache.prefetch([800000, 800001])
+    assert cache.explorer_note() is None
+    assert not path.exists()

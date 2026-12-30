@@ -71,7 +71,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         f"{summary['btc_anchors_verified_against_bitcoin']}"
     )
     if summary.get("explorer_note"):
-        _ok(summary["explorer_note"])
+        for line in str(summary["explorer_note"]).splitlines():
+            if line:
+                _ok(line)
     _ok(f"latest_btc_confirmed_seq={_shown(summary['latest_btc_confirmed_seq'])}")
     _ok(
         "latest_btc_confirmed_block_height="
@@ -217,7 +219,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Check every Bitcoin anchor against its block header. "
             "The default checks the first snapshot, the last snapshot of "
-            "each block of 100, the newest snapshot, and every snapshot "
+            "each block of 100, the newest snapshot, the newest snapshot "
+            "with a confirmed Bitcoin anchor, and every snapshot "
             "newer than the saved state."
         ),
     )

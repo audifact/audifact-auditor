@@ -79,12 +79,13 @@ def bitcoin_anchor_sample(
     latest_seq: int,
     saved_seq: int | None,
     all_anchors: bool,
+    newest_confirmed_seq: int | None = None,
 ) -> set[int] | None:
     """Seqs whose Bitcoin anchors are checked against a block header.
 
     None means every anchor. Otherwise: the first snapshot, the last snapshot
-    of each block of 100, the newest snapshot, and every snapshot newer than
-    the saved state.
+    of each block of 100, the newest snapshot, the newest snapshot with a
+    confirmed Bitcoin anchor, and every snapshot newer than the saved state.
     """
     if all_anchors:
         return None
@@ -97,6 +98,12 @@ def bitcoin_anchor_sample(
         block_end += 100
     if saved_seq is not None and saved_seq < latest_seq:
         chosen.update(range(saved_seq + 1, latest_seq + 1))
+    if (
+        isinstance(newest_confirmed_seq, int)
+        and not isinstance(newest_confirmed_seq, bool)
+        and 1 <= newest_confirmed_seq <= latest_seq
+    ):
+        chosen.add(newest_confirmed_seq)
     return {seq for seq in chosen if 1 <= seq <= latest_seq}
 
 
@@ -279,7 +286,13 @@ def verify_public_ledger(
     if check_bitcoin:
         saved = read_state(resolved_state)
         saved_seq = None if saved is None else saved["latest_snapshot_seq"]
-        sample = bitcoin_anchor_sample(latest_snapshot_seq, saved_seq, all_anchors)
+        newest_confirmed = max((job[0] for job in bitcoin_jobs), default=None)
+        sample = bitcoin_anchor_sample(
+            latest_snapshot_seq,
+            saved_seq,
+            all_anchors,
+            newest_confirmed,
+        )
         chosen = [
             job for job in bitcoin_jobs
             if sample is None or job[0] in sample
@@ -317,10 +330,20 @@ def verify_public_ledger(
     latest_confirmed_seq = None
     latest_confirmed_height = None
     latest_confirmed_time = None
-    if confirmed:
-        newest_seq = max(item[0] for item in confirmed)
+    # The seq is the highest locally verified Bitcoin anchor, not only the
+    # anchors whose headers were sampled. That seq is in the sample, so its
+    # height and block time come from the header check.
+    if check_bitcoin and bitcoin_jobs:
+        newest_seq = max(job[0] for job in bitcoin_jobs)
         on_newest = [item for item in confirmed if item[0] == newest_seq]
-        _, latest_confirmed_height, raw_time = max(on_newest, key=lambda item: item[2])
+        if not on_newest:
+            raise Exception(
+                f"newest confirmed bitcoin anchor snapshot_seq={newest_seq} "
+                "was not checked against a block header"
+            )
+        _, latest_confirmed_height, raw_time = max(
+            on_newest, key=lambda item: item[2]
+        )
         latest_confirmed_seq = newest_seq
         latest_confirmed_time = _format_block_time(raw_time)
 

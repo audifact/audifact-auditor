@@ -119,6 +119,28 @@ def _good_merkle(file_digest: bytes) -> bytes:
     return hashlib.sha256(file_digest).digest()
 
 
+def _calendar_ots(file_digest: bytes) -> bytes:
+    # The export says calendar. The proof only has to parse and match the digest.
+    return _ots(file_digest, direct=False)
+
+
+def _calendar_anchor(signing: SigningKey, seq: int) -> dict:
+    doc = {
+        "version": 1,
+        "snapshot_seq": seq,
+        "anchors": [{
+            "anchor_type": "calendar",
+            "anchor_status": "anchored",
+            "proof_path": f"ots/{seq:012d}.ots",
+            "created_at": "2026-01-01T00:00:00+00:00",
+        }],
+        "signing_key_id": "k1",
+    }
+    doc["anchor_export_hash"] = compute_anchor_export_hash(doc)
+    doc["signature"] = _sig(signing, doc["anchor_export_hash"])
+    return doc
+
+
 def _anchor(signing: SigningKey, seq: int, *, count: int = 1) -> dict:
     name = f"{seq:012d}.ots"
     anchors = []
@@ -142,12 +164,15 @@ def _anchor(signing: SigningKey, seq: int, *, count: int = 1) -> dict:
     return doc
 
 
-def _write_ledger(root, signing, rows, generated_at, *, anchor_counts=None):
+def _write_ledger(
+    root, signing, rows, generated_at, *, anchor_counts=None, calendar_seqs=None,
+):
     """rows: list of (seq, ledger_hash, prev, direct_proof)."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "ots").mkdir(exist_ok=True)
     (root / "anchors").mkdir(exist_ok=True)
     anchor_counts = anchor_counts or {}
+    calendar_seqs = set(calendar_seqs or [])
     for seq, ledger_hash, prev, direct in rows:
         snap = {
             "snapshot_seq": seq,
@@ -157,8 +182,13 @@ def _write_ledger(root, signing, rows, generated_at, *, anchor_counts=None):
             "snapshot_signing_key_id": "k1",
         }
         (root / f"{seq:012d}.json").write_text(json.dumps(snap))
-        if seq in anchor_counts:
-            digest = _file_digest(ledger_hash)
+        digest = _file_digest(ledger_hash)
+        if seq in calendar_seqs:
+            (root / "ots" / f"{seq:012d}.ots").write_bytes(_calendar_ots(digest))
+            (root / "anchors" / f"{seq:012d}.json").write_text(
+                json.dumps(_calendar_anchor(signing, seq))
+            )
+        elif seq in anchor_counts:
             (root / "ots" / f"{seq:012d}.ots").write_bytes(_ots(digest, direct=direct))
             (root / "anchors" / f"{seq:012d}.json").write_text(
                 json.dumps(_anchor(signing, seq, count=anchor_counts[seq]))
@@ -608,7 +638,10 @@ def _three(tmp_path):
     signing, keys = _signer(tmp_path)
     first = _ledger_hash("one")
     second = _ledger_hash("two")
-    third = _ledger_hash("three")
+    # Seq 3 reuses the seq 1 ledger hash so the one mined header covers it.
+    # The direct proof that fails a header check stays on seq 2, which is
+    # not the newest confirmed Bitcoin anchor.
+    third = first
     root = tmp_path / "ledger"
     _write_ledger(
         root,
@@ -619,7 +652,7 @@ def _three(tmp_path):
             (3, third, second, False),
         ],
         _generated_at(),
-        anchor_counts={1: 1, 2: 1},
+        anchor_counts={1: 1, 2: 1, 3: 1},
     )
     header = _header_hex(_good_merkle(_file_digest(first)))
     return root, keys, header, first, second, third
@@ -634,6 +667,12 @@ def test_bitcoin_anchor_sample_picks_block_ends_and_new_snapshots():
     assert bitcoin_anchor_sample(250, 250, False) == {1, 100, 200, 250}
     assert bitcoin_anchor_sample(250, 300, False) == {1, 100, 200, 250}
     assert bitcoin_anchor_sample(250, None, True) is None
+    # The tip itself is the newest confirmed anchor: the sample does not grow.
+    assert bitcoin_anchor_sample(250, None, False, 250) == {1, 100, 200, 250}
+    # Several snapshots after the newest confirmed anchor are still included
+    # only as the tip. The confirmed seq is added beside them.
+    assert bitcoin_anchor_sample(250, None, False, 247) == {1, 100, 200, 247, 250}
+    assert bitcoin_anchor_sample(250, None, False, 240) == {1, 100, 200, 240, 250}
 
 
 def test_sampled_headers_skip_a_middle_anchor_and_a_tampered_snapshot_still_fails(tmp_path):
@@ -647,10 +686,11 @@ def test_sampled_headers_skip_a_middle_anchor_and_a_tampered_snapshot_still_fail
         now=NOW,
     )
     assert summary["bitcoin_header_mode"] == "sampled"
-    assert summary["bitcoin_anchors"] == 2
-    assert summary["btc_anchors_verified"] == 2
-    assert summary["btc_anchors_verified_against_bitcoin"] == 1
+    assert summary["bitcoin_anchors"] == 3
+    assert summary["btc_anchors_verified"] == 3
+    assert summary["btc_anchors_verified_against_bitcoin"] == 2
     assert summary["btc_headers_checked"] == 1
+    assert summary["latest_btc_confirmed_seq"] == 3
     assert summary["state_result"] == "recorded"
     assert sorted(calls) == [
         ("https://blockstream.info/api", HEIGHT),
@@ -689,7 +729,8 @@ def test_sampled_headers_skip_a_middle_anchor_and_a_tampered_snapshot_still_fail
         now=NOW,
     )
     assert skipped["bitcoin_header_mode"] == "sampled"
-    assert skipped["btc_anchors_verified_against_bitcoin"] == 1
+    assert skipped["btc_anchors_verified_against_bitcoin"] == 2
+    assert skipped["latest_btc_confirmed_seq"] == 3
     assert skipped["state_result"] == "matched"
 
     snap_path = root / "000000000002.json"
@@ -704,6 +745,50 @@ def test_sampled_headers_skip_a_middle_anchor_and_a_tampered_snapshot_still_fail
             state_path=tmp_path / "tamper.json",
             now=NOW,
         )
+
+
+def test_unconfirmed_tip_checks_and_reports_the_newest_bitcoin_anchor(tmp_path):
+    signing, keys = _signer(tmp_path)
+    calendar_one = _ledger_hash("cal-1")
+    bitcoin_hash = _ledger_hash("one")
+    calendar_three = _ledger_hash("cal-3")
+    calendar_four = _ledger_hash("cal-4")
+    root = tmp_path / "ledger"
+    _write_ledger(
+        root,
+        signing,
+        [
+            (1, calendar_one, None, False),
+            (2, bitcoin_hash, calendar_one, False),
+            (3, calendar_three, bitcoin_hash, False),
+            (4, calendar_four, calendar_three, False),
+        ],
+        _generated_at(),
+        anchor_counts={2: 1},
+        calendar_seqs={1, 3, 4},
+    )
+    header = _header_hex(_good_merkle(_file_digest(bitcoin_hash)))
+    calls = []
+    summary = verify_public_ledger(
+        root,
+        str(keys),
+        header_fetcher=_fetcher(header, calls),
+        state_path=tmp_path / "state.json",
+        now=NOW,
+    )
+    assert summary["latest_snapshot_seq"] == 4
+    assert summary["calendar_anchors"] == 3
+    assert summary["bitcoin_anchors"] == 1
+    assert summary["btc_anchors_verified"] == 1
+    assert summary["btc_anchors_verified_against_bitcoin"] == 1
+    assert summary["btc_headers_checked"] == 1
+    assert summary["latest_btc_confirmed_seq"] == 2
+    assert summary["latest_btc_confirmed_block_height"] == HEIGHT
+    assert summary["bitcoin_header_mode"] == "sampled"
+    assert sorted(calls) == [
+        ("https://blockstream.info/api", HEIGHT),
+        ("https://mempool.space/api", HEIGHT),
+    ]
 
 
 def test_all_anchors_checks_every_anchor_on_a_short_chain(tmp_path):

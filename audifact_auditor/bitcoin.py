@@ -221,19 +221,15 @@ class HeaderCache:
         self.workers = workers
         self.require_all_explorers = require_all_explorers
         self.checked: set[int] = set()
-        self.failed_explorers: set[str] = set()
+        self._notes: list[str] = []
+        self._settled: set[int] = set()
         self._sessions: dict[str, requests.Session] = {}
         self._data = self._load()
 
     def explorer_note(self) -> str | None:
-        if not self.failed_explorers:
+        if not self._notes:
             return None
-        failed = sorted(self.failed_explorers)
-        ok = len(self.apis) - len(failed)
-        return (
-            f"checked by {ok} of {len(self.apis)} explorers "
-            f"({', '.join(failed)} failed)"
-        )
+        return "\n".join(self._notes)
 
     def _load(self) -> dict:
         if not self.path.exists():
@@ -296,6 +292,8 @@ class HeaderCache:
         """Fetch any heights the cache does not already cover. One pool per explorer."""
         needed = []
         for height in sorted({int(height) for height in heights}):
+            if height in self._settled:
+                continue
             if not self._covers(self._data.get(str(height))):
                 needed.append(height)
         if not needed:
@@ -325,7 +323,7 @@ class HeaderCache:
                 pool.shutdown(wait=True, cancel_futures=True)
 
         staged = {}
-        noted: set[str] = set()
+        notes: list[str] = []
         for height in needed:
             records = []
             failures = []
@@ -365,10 +363,16 @@ class HeaderCache:
                 "header_hex": str(first["header_hex"]).strip().lower(),
                 "apis": [api for api, _record in records],
             }
-            noted.update(api for api, _exc in failures)
-        self.failed_explorers.update(noted)
+            if failures:
+                failed = sorted(api for api, _exc in failures)
+                notes.append(
+                    f"checked by {len(records)} of {len(self.apis)} explorers "
+                    f"({', '.join(failed)} failed) height={height}"
+                )
         self._data.update(staged)
         self._save()
+        self._notes.extend(notes)
+        self._settled.update(needed)
 
     def header_for(self, height: int) -> CBlockHeader:
         self.prefetch([height])
